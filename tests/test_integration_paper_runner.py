@@ -42,7 +42,8 @@ class _MockDerivClient:
     async def ticks_history(self, symbol: str, count: int, style: str, **kw):
         if style == "candles":
             return {"candles": []}  # engine keeps its own preloaded candles
-        return {"prices": [self.tp_price]}
+        # Real Deriv shape (probe 2026-10-22): tick prices nest under history.prices.
+        return {"history": {"prices": [self.tp_price]}}
 
     async def reconnect(self, max_attempts: int = 5) -> bool:
         return True

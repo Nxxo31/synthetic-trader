@@ -675,7 +675,9 @@ class PaperTradingEngine:
                     count=5,
                     style="ticks",
                 )
-                ticks = fresh.get("prices", [])
+                # Deriv nests tick prices under `history.prices`; a root read
+                # always yields [] → silent WS-reconnect churn, NO_DATA trades.
+                ticks = fresh.get("history", {}).get("prices", [])
                 if ticks:
                     empty_streak = 0  # reset on success
                     # Use the latest tick price
@@ -741,7 +743,8 @@ class PaperTradingEngine:
             fresh = await client.ticks_history(
                 symbol=self.symbol, count=1, style="ticks"
             )
-            ticks = fresh.get("prices", [])
+            # Same nesting as above: history.prices, not a root `prices` key.
+            ticks = fresh.get("history", {}).get("prices", [])
             if ticks:
                 close = float(ticks[-1])
                 if signal.type == SignalType.LONG:

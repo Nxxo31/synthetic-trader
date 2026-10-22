@@ -16,6 +16,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import pytest
@@ -202,3 +203,100 @@ class TestWriteRealtimeTrade:
             record = json.loads(line)  # Should not raise
             assert "direction" in record
             assert "pnl" in record
+
+
+# ---------------------------------------------------------------------------
+#  Test _simulate_paper_trade — Deriv `history.prices` nesting regression
+#  (bug 2026-10-22: ticks_history style="ticks" nests prices under
+#  `history.prices`; a root `fresh.get("prices")` always returned [] and
+#  every paper trade degraded into reconnect churn + NO_DATA.)
+# ---------------------------------------------------------------------------
+
+
+from src.strategies.base import Signal, SignalType  # noqa: E402
+
+
+class _FakeDerivClient:
+    """ticks_history stub mirroring the real Deriv response shape:
+    tick prices arrive nested under ``history.prices``, never at the root."""
+
+    def __init__(self, prices: list[float]) -> None:
+        self._prices = list(prices)
+        self.calls: list[dict[str, Any]] = []
+
+    async def ticks_history(self, **kwargs: Any) -> dict[str, Any]:
+        self.calls.append(kwargs)
+        n = len(self._prices)
+        return {
+            "echo_req": kwargs,
+            "msg_type": "ticks_history",
+            "history": {"prices": list(self._prices), "times": [0] * n},
+        }
+
+
+def _signal(
+    stype: SignalType, entry: float, sl: float, tp: float, duration: int = 900
+) -> Signal:
+    return Signal(
+        type=stype,
+        symbol="R_100",
+        entry_price=entry,
+        stop_loss=sl,
+        take_profit=tp,
+        duration_seconds=duration,
+        confidence=0.5,
+    )
+
+
+class TestSimulatePaperTradeTicksNesting:
+    """_simulate_paper_trade must read tick prices from history.prices."""
+
+    async def test_long_tp_hit_reads_nested_prices(
+        self, realtime_files: dict[str, str], tmp_path: Path
+    ) -> None:
+        """A LONG whose price reaches TP must exit TP, not NO_DATA.
+
+        Pre-fix this returned (0.0, 'NO_DATA', entry): the root read
+        ``fresh.get('prices')`` never saw the nested history.prices list.
+        """
+        engine = _make_minimal_engine(tmp_path)
+        client = _FakeDerivClient(prices=[101.0, 102.0, 106.0])
+        signal = _signal(SignalType.LONG, entry=100.0, sl=95.0, tp=105.0)
+
+        pnl, reason, exit_price = await engine._simulate_paper_trade(client, signal, 1000.0)  # type: ignore[arg-type]
+
+        assert reason == "TP"
+        assert exit_price == pytest.approx(105.0)
+        assert pnl == pytest.approx(50.0)  # size * (tp - entry) / entry
+
+    async def test_short_sl_hit_reads_nested_prices(
+        self, realtime_files: dict[str, str], tmp_path: Path
+    ) -> None:
+        """A SHORT whose price rises to SL must exit SL, not NO_DATA."""
+        engine = _make_minimal_engine(tmp_path)
+        client = _FakeDerivClient(prices=[99.0, 103.0, 106.0])
+        signal = _signal(SignalType.SHORT, entry=100.0, sl=105.0, tp=95.0)
+
+        pnl, reason, exit_price = await engine._simulate_paper_trade(client, signal, 1000.0)  # type: ignore[arg-type]
+
+        assert reason == "SL"
+        assert exit_price == pytest.approx(105.0)
+        assert pnl == pytest.approx(-50.0)  # -size * (sl - entry) / entry
+
+    async def test_time_exit_reads_nested_prices(
+        self, realtime_files: dict[str, str], tmp_path: Path
+    ) -> None:
+        """The time-exit branch (count=1) must also read history.prices.
+
+        Prices that never reach SL/TP exhaust duration_seconds and force
+        the TIME exit, which closes at the last (nested) tick.
+        """
+        engine = _make_minimal_engine(tmp_path)
+        client = _FakeDerivClient(prices=[101.0, 102.0, 103.0])
+        signal = _signal(SignalType.LONG, entry=100.0, sl=95.0, tp=110.0, duration=1)
+
+        pnl, reason, exit_price = await engine._simulate_paper_trade(client, signal, 1000.0)  # type: ignore[arg-type]
+
+        assert reason == "TIME"
+        assert exit_price == pytest.approx(103.0)
+        assert pnl == pytest.approx(30.0)  # size * (close - entry) / entry
