@@ -1,0 +1,55 @@
+{
+  "kind": "trade_outcome",
+  "tag": "apertura-2026-10-14",
+  "mode": "paper",
+  "date": "2026-10-14",
+  "generated_at": "2026-10-14T14:22:32.528324+00:00",
+  "account": "demo",
+  "balance_start": 9985.65,
+  "daily_pnl": 0,
+  "daily_pnl_this_scan": 0,
+  "daily_drawdown": 0.0,
+  "circuit_breaker_triggered": false,
+  "signals_scanned_windows": 5,
+  "trades_opened_this_scan": 0,
+  "trades_today_total": 0,
+  "wins_today": 0,
+  "losses_today": 0,
+  "per_strategy": [
+    {
+      "strategy": "breakout",
+      "symbol": "RB100",
+      "status": "window_expired",
+      "trades": 0,
+      "error": null
+    },
+    {
+      "strategy": "volatility",
+      "symbol": "R_100",
+      "status": "window_expired",
+      "trades": 0,
+      "error": null
+    },
+    {
+      "strategy": "confluence",
+      "symbol": "RB100",
+      "status": "window_expired",
+      "trades": 0,
+      "error": null
+    },
+    {
+      "strategy": "step_index",
+      "symbol": "stpRNG",
+      "status": "window_expired",
+      "trades": 0,
+      "error": null
+    },
+    {
+      "strategy": "drift_boom_crash",
+      "symbol": "BOOM1000",
+      "status": "window_expired",
+      "trades": 0,
+      "error": null
+    }
+  ]
+}
