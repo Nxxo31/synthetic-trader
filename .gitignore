@@ -34,3 +34,10 @@ dashboard/.next/
 dashboard/.git/
 dashboard/out/
 dashboard/build/
+
+# Salidas de pytest y artefactos de scan
+pytest_output.txt
+collection*.txt
+%TEMP%*.txt
+scan_output.log
+nul
