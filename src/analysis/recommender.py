@@ -17,6 +17,7 @@ from src.strategies.base import Signal, SignalType
 logger = logging.getLogger(__name__)
 
 
+
 def confidence_label(score: float) -> str:
     """Convierte un score 0-1 en etiqueta de confianza."""
     if score >= 0.8:
@@ -144,3 +145,6 @@ def generate_recommendation(
     """
     rec = Recommender(capital=capital)
     return rec.generate_recommendation(signal, score, size, circuit_breaker)
+
+# Alias for paper_trader.py compatibility
+RecommendationEngine = Recommender
