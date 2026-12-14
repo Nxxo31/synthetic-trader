@@ -7,7 +7,8 @@ import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+import pandas as pd
+from fastapi import Depends, FastAPI, Header, WebSocket, WebSocketDisconnect, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse
 
@@ -19,13 +20,40 @@ app = FastAPI(
     description="Multi-factor scoring + Kelly dinámico + circuit breaker dual",
 )
 
+# CORS (review finding #1): the dashboard origin(s) explicitly — never
+# wildcard+credentials, which let any web page drive trade endpoints.
+# Override with TRADER_CORS_ORIGINS="http://a,http://b" when deploying.
+_CORS_ORIGINS = [
+    o.strip()
+    for o in os.environ.get(
+        "TRADER_CORS_ORIGINS",
+        "http://localhost:3000,http://127.0.0.1:3000",
+    ).split(",")
+    if o.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
+    allow_origins=_CORS_ORIGINS,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+def _require_control_token(
+    x_trader_token: str | None = Header(default=None),
+) -> None:
+    """Gate for trade/control endpoints (finding #1).
+
+    If TRADER_CONTROL_TOKEN is set in the environment, mutating calls must
+    carry the matching value in the X-Trader-Token header. Unset → open
+    (localhost dev default, documented in PROJECT.md).
+    """
+    expected = os.environ.get("TRADER_CONTROL_TOKEN", "")
+    if expected and x_trader_token != expected:
+        raise HTTPException(status_code=401, detail="X-Trader-Token inválido o ausente.")
+
 
 PROJECT_ROOT = Path(__file__).parent.parent.parent
 REPORTS_DIR = PROJECT_ROOT / "reports" / "backtest"
@@ -46,7 +74,7 @@ ALLOCATOR_CONFIG_FILE = PROJECT_ROOT / "realtime" / "allocator_config.json"
 
 @app.get("/api/health")
 async def health() -> dict:
-    return with_aliases({"status": "ok", "timestamp": datetime.utcnow().isoformat(), "version": "0.2.0"})
+    return with_aliases({"status": "ok", "timestamp": datetime.now(timezone.utc).isoformat(), "version": "0.2.0"})
 
 
 # ---------------------------------------------------------------------------
@@ -100,6 +128,375 @@ async def get_latest_backtest() -> JSONResponse:
 
 
 # ---------------------------------------------------------------------------
+# Backtest run endpoint — on-demand execution
+# ---------------------------------------------------------------------------
+
+from pydantic import BaseModel, Field
+from src.backtest.engine import BacktestEngine, BacktestResult
+from src.risk.manager import RiskConfig
+from src.trading.strategy_factory import create_strategy, list_strategies
+
+
+class BacktestRunRequest(BaseModel):
+    strategy: str = Field(..., description="Strategy name (e.g. 'breakout', 'volatility', 'volatility_v2', 'step_index')")
+    symbol: str = Field(default="R_100", description="Deriv symbol")
+    count: int = Field(default=5000, ge=100, le=50000, description="Number of candles to backtest (used if no date range)")
+    granularity: int = Field(default=60, description="Candle granularity in seconds (60, 300, 3600)")
+    # Optional date range (ISO format YYYY-MM-DD) — if provided, filters loaded data
+    start_date: str | None = Field(default=None, description="Start date (YYYY-MM-DD)")
+    end_date: str | None = Field(default=None, description="End date (YYYY-MM-DD)")
+    initial_capital: float = Field(default=10000.0, gt=0, description="Starting capital")
+    spread_pips: float = Field(default=0.3, ge=0, description="Spread cost per trade (pips)")
+    slippage_pips: float = Field(default=0.15, ge=0, description="Slippage per trade (pips)")
+    use_dynamic_kelly: bool = Field(default=True, description="Use confidence+vol dynamic Kelly")
+    use_circuit_breaker: bool = Field(default=True, description="Enable dual circuit breaker")
+    # Optional: pre-downloaded candle data as JSON (epoch,open,high,low,close,volume)
+    candle_data: list[dict] | None = Field(default=None, description="Optional pre-loaded candle data")
+
+
+class BacktestRunResponse(BaseModel):
+    strategy: str
+    symbol: str
+    total_trades: int
+    win_rate: float
+    total_pnl: float
+    sharpe_ratio: float
+    max_drawdown: float
+    profit_factor: float
+    expectancy: float
+    gate_passed: bool
+    gate_failures: list[str]
+    equity_curve: list[float]
+    report_file: str
+
+
+@app.post("/api/backtest/run", response_model=BacktestRunResponse)
+async def run_backtest(req: BacktestRunRequest) -> BacktestRunResponse:
+    """Ejecuta backtest bajo demanda y guarda reporte."""
+    # Validate strategy
+    available = list_strategies()
+    if req.strategy not in available:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown strategy '{req.strategy}'. Available: {available}",
+        )
+
+    # Load candle data
+    df: pd.DataFrame | None = None
+    if req.candle_data:
+        # Use provided data
+        df = pd.DataFrame(req.candle_data)
+    else:
+        # Try load from local Parquet cache
+        candles_dir = PROJECT_ROOT / "data" / "candles"
+        cache_file = candles_dir / f"{req.symbol}_candles_{req.granularity}s.parquet"
+        if not cache_file.exists():
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"No cached candle data for {req.symbol} ({req.granularity}s). "
+                    "Provide 'candle_data' in request or pre-download data via collector."
+                ),
+            )
+        df = pd.read_parquet(cache_file)
+
+    # Filter by date range if provided
+    if req.start_date or req.end_date:
+        if "datetime" not in df.columns:
+            # Ensure datetime column exists
+            df["datetime"] = pd.to_datetime(df["epoch"], unit="s")
+        if req.start_date:
+            start_dt = pd.Timestamp(req.start_date)
+            df = df[df["datetime"] >= start_dt]
+        if req.end_date:
+            end_dt = pd.Timestamp(req.end_date) + pd.Timedelta(days=1)  # inclusive
+            df = df[df["datetime"] < end_dt]
+        df = df.reset_index(drop=True)
+
+    # Apply count limit (after date filtering)
+    if len(df) > req.count:
+        df = df.tail(req.count).reset_index(drop=True)
+
+    if df is None or df.empty or len(df) < 100:
+        raise HTTPException(
+            status_code=400,
+            detail="Insufficient candle data for backtest (min 100 candles)",
+        )
+
+    # Ensure required columns
+    required_cols = {"epoch", "open", "high", "low", "close"}
+    if not required_cols.issubset(df.columns):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Candle data missing required columns: {required_cols - set(df.columns)}",
+        )
+
+    # Create strategy instance
+    strategy = create_strategy(req.strategy, symbol=req.symbol)
+
+    # Risk config (use defaults from RiskConfig)
+    risk_config = RiskConfig()
+
+    # Run backtest
+    engine = BacktestEngine(
+        strategy=strategy,
+        risk_config=risk_config,
+        spread_pips=req.spread_pips,
+        slippage_pips=req.slippage_pips,
+        use_dynamic_kelly=req.use_dynamic_kelly,
+        use_circuit_breaker=req.use_circuit_breaker,
+        candle_granularity_s=req.granularity,
+    )
+    result: BacktestResult = engine.run(df, initial_capital=req.initial_capital)
+
+    # Save report
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    timestamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    report_filename = f"backtest_{req.strategy}_{req.symbol}_{req.granularity}s_{timestamp}.json"
+    report_path = REPORTS_DIR / report_filename
+    report_data = {
+        "strategy": req.strategy,
+        "symbol": req.symbol,
+        "granularity": req.granularity,
+        "count": len(df),
+        "initial_capital": req.initial_capital,
+        "spread_pips": req.spread_pips,
+        "slippage_pips": req.slippage_pips,
+        "use_dynamic_kelly": req.use_dynamic_kelly,
+        "use_circuit_breaker": req.use_circuit_breaker,
+        **result.to_dict(),
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    }
+    report_path.write_text(json.dumps(report_data, indent=2))
+
+    return with_aliases(BacktestRunResponse(
+        strategy=req.strategy,
+        symbol=req.symbol,
+        total_trades=result.total_trades,
+        win_rate=result.win_rate,
+        total_pnl=result.total_pnl,
+        sharpe_ratio=result.sharpe_ratio,
+        max_drawdown=result.max_drawdown,
+        profit_factor=result.profit_factor,
+        expectancy=result.expectancy,
+        gate_passed=result.gate_passed,
+        gate_failures=result.gate_failures,
+        equity_curve=result.equity_curve,
+        report_file=report_filename,
+    ))
+
+
+# ---------------------------------------------------------------------------
+# Deriv live connection + paper trading console
+# ---------------------------------------------------------------------------
+
+from src.trading.kill_switch import is_killed, set_kill, clear_kill
+from src.trading.paper_execution import execute_paper_trade, TradeRefused
+
+
+class PaperTradeRequest(BaseModel):
+    symbol: str = Field(default="R_100", description="Deriv symbol")
+    contract_type: str = Field(default="CALL", description="CALL (UP) or PUT (DOWN)")
+    stake: float = Field(default=1.0, gt=0, description="Stake USD")
+    duration: int = Field(default=60, gt=0, description="Contract duration")
+    duration_unit: str = Field(default="s", description="s | m | h | d")
+
+
+@app.get("/api/deriv/status")
+async def deriv_status() -> dict:
+    """Estado de conexión Deriv: token, modo, kill switch, cuenta activa."""
+    token_ok = True
+    account_id = None
+    is_demo = None
+    try:
+        from src.connection.deriv_client import DerivConfig
+        cfg = DerivConfig.from_yaml(str(PROJECT_ROOT / "config" / "deriv.yaml"))
+        account_id = cfg.account_id
+        is_demo = cfg.is_demo
+    except Exception:
+        # No leak exception internals to an unauthenticated endpoint (finding #16)
+        token_ok = False
+    return with_aliases({
+        "token_configured": token_ok,
+        "account": account_id,
+        "is_demo": is_demo,
+        "mode": "trading" if token_ok else "public_data_only",
+        "kill_switch": is_killed(),
+        "risk_rules": {
+            "max_stake_pct": 0.02,
+            "daily_loss_limit_pct": 0.05,
+            "demo_only": True,
+        },
+    })
+
+
+def _fallback_config():
+    """Public-only config when the project YAML/env is unavailable (finding #7).
+
+    ``DerivClient.__new__`` skips __init__ and crashes connect_public() —
+    public market data needs no credentials, so build a proper config with the
+    repo's known public endpoints instead.
+    """
+    from src.connection.deriv_client import DerivConfig
+    return DerivConfig(
+        api_base_url="https://api.derivws.com",
+        app_id="",
+        api_token="",
+        demo_account="",
+        real_account="",
+        is_demo=True,
+        otp_lifetime=120,
+        ws_demo_path="/trading/v1/options/ws/demo",
+        ws_real_path="/trading/v1/options/ws/real",
+        ws_public_path="/trading/v1/options/ws/public",
+        otp_path="/trading/v1/options/accounts",
+    )
+
+
+@app.get("/api/deriv/symbols")
+async def deriv_symbols() -> list:
+    """Símbolos activos en Deriv vía WebSocket público (sin auth)."""
+    from src.connection.deriv_client import DerivConfig, DerivClient
+    try:
+        cfg = DerivConfig.from_yaml(str(PROJECT_ROOT / "config" / "deriv.yaml"))
+    except Exception:
+        cfg = _fallback_config()
+    client = DerivClient(cfg)
+    try:
+        await client.connect_public()
+        resp = await client.active_symbols()
+        return with_aliases([
+            {
+                "symbol": s.get("symbol"),
+                "display_name": s.get("display_name"),
+                "market": s.get("market"),
+                "submarket": s.get("submarket"),
+                "exchange_is_open": s.get("exchange_is_open"),
+            }
+            for s in resp.get("active_symbols", [])
+        ])
+    finally:
+        await client.disconnect()
+
+
+@app.get("/api/deriv/candles/{symbol}")
+async def deriv_candles(symbol: str, granularity: int = 60, count: int = 120) -> list:
+    """Velas en vivo desde el WS público de Deriv (chart del dashboard)."""
+    from src.connection.deriv_client import DerivConfig, DerivClient
+    try:
+        cfg = DerivConfig.from_yaml(str(PROJECT_ROOT / "config" / "deriv.yaml"))
+    except Exception:
+        cfg = _fallback_config()
+    client = DerivClient(cfg)
+    try:
+        await client.connect_public()
+        resp = await client.ticks_history(
+            symbol=symbol, count=min(count, 1000), style="candles", granularity=granularity
+        )
+        return with_aliases(resp.get("candles", []))
+    finally:
+        await client.disconnect()
+
+
+@app.get("/api/deriv/balance")
+async def deriv_balance() -> dict:
+    """Balance de la cuenta demo (requiere token)."""
+    from src.connection.deriv_client import DerivConfig, DerivClient, DerivAPIError
+    try:
+        cfg = DerivConfig.from_yaml(str(PROJECT_ROOT / "config" / "deriv.yaml"))
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Token no configurado: {e}")
+    client = DerivClient(cfg)
+    try:
+        await client.connect()
+        resp = await client.balance()
+        return with_aliases({
+            "balance": resp.get("balance"),
+            "currency": resp.get("currency"),
+            "account": cfg.account_id,
+            "demo": cfg.is_demo,
+        })
+    except DerivAPIError as e:
+        raise HTTPException(status_code=503, detail=f"Deriv API error: {e}")
+    finally:
+        await client.disconnect()
+
+
+@app.get("/api/deriv/portfolio")
+async def deriv_portfolio() -> dict:
+    """Contratos abiertos en la cuenta demo (requiere token)."""
+    from src.connection.deriv_client import DerivConfig, DerivClient, DerivAPIError
+    try:
+        cfg = DerivConfig.from_yaml(str(PROJECT_ROOT / "config" / "deriv.yaml"))
+    except Exception as e:
+        raise HTTPException(status_code=503, detail=f"Token no configurado: {e}")
+    client = DerivClient(cfg)
+    try:
+        await client.connect()
+        resp = await client.portfolio()
+        return with_aliases({"open_contracts": resp.get("portfolio", {}).get("contracts", [])})
+    except DerivAPIError as e:
+        raise HTTPException(status_code=503, detail=f"Deriv API error: {e}")
+    finally:
+        await client.disconnect()
+
+
+@app.post("/api/trade/paper")
+async def api_place_paper_trade(req: PaperTradeRequest, _: None = Depends(_require_control_token)) -> dict:
+    """Coloca un trade PAPER en cuenta demo (kill switch + risk caps activos)."""
+    if req.contract_type not in ("CALL", "PUT"):
+        raise HTTPException(status_code=400, detail="contract_type debe ser CALL o PUT")
+    try:
+        result = await execute_paper_trade(
+            symbol=req.symbol,
+            contract_type=req.contract_type,
+            stake=req.stake,
+            duration=req.duration,
+            duration_unit=req.duration_unit,
+        )
+        return with_aliases(result)
+    except TradeRefused as e:
+        raise HTTPException(status_code=403, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Error ejecutando trade: {e}")
+
+
+@app.get("/api/bot/control")
+async def bot_control() -> dict:
+    """Estado de control del bot: kill switch + paper state + token."""
+    state = None
+    if REALTIME_STATE_FILE.exists():
+        try:
+            state = json.loads(REALTIME_STATE_FILE.read_text())
+        except Exception:
+            state = None
+    # Real detection, not a hardcoded True (finding #17)
+    try:
+        from src.connection.deriv_client import DerivConfig
+        DerivConfig.from_yaml(str(PROJECT_ROOT / "config" / "deriv.yaml"))
+        token_configured = True
+    except Exception:
+        token_configured = False
+    return with_aliases({
+        "kill_switch": is_killed(),
+        "paper_state": state,
+        "token_configured": token_configured,
+    })
+
+
+@app.post("/api/bot/kill")
+async def bot_kill(reason: str = "dashboard", _: None = Depends(_require_control_token)) -> dict:
+    """Activa el kill switch — detiene el paper runner en la próxima iteración."""
+    return with_aliases(set_kill(reason=reason, source="api"))
+
+
+@app.post("/api/bot/clear-kill")
+async def bot_clear_kill(_: None = Depends(_require_control_token)) -> dict:
+    """Desactiva el kill switch — reanuda el trading paper."""
+    return with_aliases(clear_kill())
+
+
+# ---------------------------------------------------------------------------
 # Bot status (simulated — will be wired to live bot when paper trading runs)
 # ---------------------------------------------------------------------------
 
@@ -134,7 +531,7 @@ async def get_bot_status() -> dict:
                 },
                 "gate_passed": False,
                 "gate_failures": [],
-                "last_update": state.get("last_update", datetime.utcnow().isoformat()),
+                "last_update": state.get("last_update", datetime.now(timezone.utc).isoformat()),
             })
         except Exception:
             pass  # fallback to backreport
@@ -165,7 +562,7 @@ async def get_bot_status() -> dict:
             },
             "gate_passed": False,
             "gate_failures": [],
-            "last_update": datetime.utcnow().isoformat(),
+            "last_update": datetime.now(timezone.utc).isoformat(),
         })
     data = json.loads(json_files[0].read_text())
     cb = data.get("circuit_breaker_status", {})
@@ -190,7 +587,7 @@ async def get_bot_status() -> dict:
         },
         "gate_passed": data.get("gate_passed", False),
         "gate_failures": data.get("gate_failures", []),
-        "last_update": datetime.utcnow().isoformat(),
+        "last_update": datetime.now(timezone.utc).isoformat(),
     })
 
 
@@ -277,6 +674,13 @@ async def get_market_symbols() -> list:
         {"symbol": "CRASH1000", "display": "Crash 1000", "category": "Boom/Crash"},
         {"symbol": "STEPT10", "display": "Step 10", "category": "Step"},
     ])
+
+
+@app.get("/api/strategies")
+async def get_strategies() -> dict:
+    """Estrategias disponibles con metadata."""
+    from src.trading.strategy_factory import available_strategies
+    return with_aliases(available_strategies())
 
 
 # ---------------------------------------------------------------------------

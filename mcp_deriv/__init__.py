@@ -1,0 +1,1 @@
+"""Deriv MCP server package."""

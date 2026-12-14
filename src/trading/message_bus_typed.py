@@ -11,6 +11,7 @@ Based on NautilusTrader's MessageBus with:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections import defaultdict
 from collections.abc import Callable
@@ -331,7 +332,7 @@ class TypedMessageBus:
             return
 
         try:
-            if asyncio.iscoroutinefunction(handler):
+            if inspect.iscoroutinefunction(handler):
                 response = await handler(req)
             else:
                 response = handler(req)
@@ -370,7 +371,7 @@ class TypedMessageBus:
                     handlers = self._router.get_handlers(topic)
                     for handler in handlers:
                         try:
-                            if asyncio.iscoroutinefunction(handler):
+                            if inspect.iscoroutinefunction(handler):
                                 await handler(event)
                             else:
                                 handler(event)
@@ -384,7 +385,7 @@ class TypedMessageBus:
                     # Call wildcard subscribers
                     for handler in self._wildcard_handlers:
                         try:
-                            if asyncio.iscoroutinefunction(handler):
+                            if inspect.iscoroutinefunction(handler):
                                 await handler(event)
                             else:
                                 handler(event)

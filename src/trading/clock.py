@@ -9,6 +9,7 @@ Based on NautilusTrader's Clock pattern:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import time
 from abc import ABC, abstractmethod
 from collections.abc import Callable
@@ -257,7 +258,7 @@ class Timer:
         while self._running:
             start = self.clock.now_ns
             try:
-                if asyncio.iscoroutinefunction(self.callback):
+                if inspect.iscoroutinefunction(self.callback):
                     await self.callback()
                 else:
                     self.callback()

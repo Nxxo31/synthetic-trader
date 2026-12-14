@@ -406,6 +406,13 @@ class PaperTradingEngine:
                 # Check daily rollover (generate report if new day UTC)
                 self._check_daily_rollover()
 
+                # External kill switch (dashboard/MCP/operador) — beats everything
+                from src.trading.kill_switch import is_killed
+                if is_killed().get("active"):
+                    logger.warning("Kill switch externo activo — deteniendo paper trading")
+                    self.is_running = False
+                    break
+
                 # Check if we're halted
                 cb_ok, cb_reason = self.circuit_breaker.can_trade()
                 if not cb_ok:

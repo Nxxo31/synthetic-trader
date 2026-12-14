@@ -1,8 +1,120 @@
 # PROJECT.md — Synthetic Trader SaaS
 
-> **Estado:** Activo — Paper Trading 24/7 en curso (stpRNG + step_index) | **Versión:** 0.4.0 | **Última actualización:** 2026-10-11
+> **Estado:** Activo — Paper Trading 24/7 + MCP Deriv + Consola Web Live | **Versión:** 0.5.0 | **Última actualización:** 2026-12-14
 
 ---
+
+## 📋 Sesión 2026-12-14 — MCP Deriv + Consola Web Live + Backtest API
+
+### Objetivo
+App web para interactuar con el bot + MCP server que conecta a Deriv para operar
+(paper) los mercados. Además: terminar backlog B-1/B-2 y testing QA.
+
+### Verificación de skills/AGENTS.md de trading (hallazgos)
+- Skills: `trader-protocol` (protocolo paper trading dark-memory, DEMO_MODE),
+  `synthetic-trader-development` (convenciones del repo), `trade-log-bus-protocol`.
+- AGENTS.md: `synthetic-trader/AGENTS.md` (pipeline 4 fases, reglas de riesgo)
+  y `~/.hermes/profiles/trader/AGENTS.md` (guardrails duros: kill switch,
+  audit trail en dark-memory, ciclo de decisión multi-agente).
+- Estrategias Gems/Kraken ya implementadas: `step_index` (Gems) y
+  `drift_boom_crash` (Kraken) — ver §Investigación: Gems y Kraken.
+
+### Cambios aplicados
+
+**MCP server (`mcp_deriv/server.py`, stdio JSON-RPC, sin deps nuevas):**
+13 herramientas `deriv_*`: status, list_strategies, get_symbols, get_candles
+(save_to_cache→parquet), get_ticks, get_balance, get_portfolio, profit_table,
+proposal, place_paper_trade, run_backtest, bot_status, kill_switch. Modo
+público (WS sin auth) + modo trading (token). Protocolo MCP validado con
+handshake + tools/list + tools/call reales sobre stdio.
+
+**Ejecución compartida (`src/trading/paper_execution.py`):**
+Única fuente de verdad para trades paper (MCP y API delegan en ella). Gates en
+orden: kill switch → DEMO_MODE obligatorio (rechaza is_demo=false) → daily
+loss 5% (desde paper_state) → stake cap 2% del balance live → proposal → buy.
+TradeRefused para rechazos pre-trade; DerivAPIError para fallos broker.
+
+**Kill switch externo (`src/trading/kill_switch.py`):**
+Flag JSON atómico (`realtime/kill_switch.json`) — fuente única de parada.
+Escritura temp+os.replace; archivo corrupto = fail-safe (tratado como activo).
+`paper_runner.py` lo chequea cada iteración del loop → halt limpio.
+
+**API live (server.py):** `GET /api/deriv/status|symbols|candles/{symbol}|
+balance|portfolio`, `POST /api/trade/paper` (403 con detalle si un gate
+rechaza), `GET /api/bot/control`, `POST /api/bot/kill|clear-kill`.
+
+**Backtest API (B-2):** `POST /api/backtest/run` con strategy/symbol/
+granularity/start_date/end_date/initial_capital; filtro por fechas + límite
+count; guarda reporte en `reports/backtest/`. `GET /api/strategies` (metadata
+del factory). Dashboard `/backtest`: formulario dinámico (estrategias y
+símbolos desde API, mapeo timeframe→granularity) ya alineado.
+
+**Consola web (`dashboard/src/app/live/`):** status Deriv (token/demo/kill
+switch), chart de velas en vivo (polling 5s, recharts), panel trade paper
+(CALL/PUT, stake, duración), balance demo, botón KILL SWITCH. Nav: enlace "Live".
+
+**Backend deprecations:** `datetime.utcnow()` → `datetime.now(timezone.utc)`
+(5), `asyncio.iscoroutinefunction()` → `inspect.iscoroutinefunction()` (6).
+
+**Deps:** `pyarrow>=22.0`, `pandas>=2.2`, `pyyaml>=6.0` (Windows/Python 3.14:
+15.0.2 y 2.2.0 pinneados no tienen wheels y fallan sin MSVC).
+
+### Verificación
+- **197 tests passed** (179 previos + 18 nuevos en
+  `tests/test_deriv_mcp_and_live.py`: kill switch cycle/corrupt, preflight
+  gates, MCP handshake/tools/list/unknown-tool/status/strategies/bot_status/
+  paper-trade-refused, API status/control/kill/clear/bad-contract/403-path).
+- Smoke test stdio real: initialize → tools/list (13 tools) →
+  deriv_get_candles R_100 → 5 velas reales del WS público Deriv.
+- Token Deriv: `DERIV_API_TOKEN` (pat_…) + `DERIV_APP_ID=1089` presentes en el
+  entorno global (`.env` local del repo no existe; no se fabrican credenciales).
+
+### Code review (gate, 2026-12-14) — 19 hallazgos triados y corregidos
+Revisión delegada sobre las superficies de riesgo (kill_switch, paper_execution,
+MCP server, endpoints live). Corregidos los 6 altos + 7 medios + los bajos
+triviales:
+
+- **#1 (alto)** CORS wildcard+credentials eliminado → orígenes explícitos
+  (`TRADER_CORS_ORIGINS`); endpoints mutantes (trade/kill/clear-kill) gated con
+  `X-Trader-Token` opcional vía `TRADER_CONTROL_TOKEN` (401 si mismatch).
+- **#2 (alto)** Preflight verifica que la cuenta activa sea demo real
+  (prefijo `DOT…`) — un YAML con is_demo=true apuntando a ROT ya no opera.
+- **#3/#4 (alto)** Breaker diario ahora lee PnL de HOY desde trades.jsonl
+  (fecha UTC, fail-safe ante corrupto) + ledger `manual_trades.jsonl` donde
+  cada trade externo (API/MCP) registra su stake; exposición manual ≤ 5%.
+- **#5 (alto)** Escrituras del kill switch reintentan ante PermissionError de
+  Windows (5×backoff); clear atómico por overwrite (nunca unlink) + fsync.
+- **#6** `deriv_kill_switch` action `status` ya no ACTIVA el switch.
+- **#7 (alto)** `DerivClient.__new__` eliminado — fallback config público en
+  MCP y API para modo sin token.
+- **#8/#19** dispatch MCP: batches JSON-RPC, scalars, mensajes sin id
+  (notificación) y params raros no matan el loop; try/except en main().
+- **#9/#15** connect() dentro de try + disconnect() suprimido
+  (contextlib.suppress) para no enmascarar errores; DerivAPIError → 503.
+- **#11** _daily_loss_used fail-safe (TradeRefused) ante ledger corrupto.
+- **#12** proposal sin id o ask_price > cap → abortado antes de buy.
+- **#13** límite diario recalibrado sobre balance vivo cuando está disponible.
+- **#16/#17** status no filtra texto de excepciones; bot_control reporta
+  token_configured real (no hardcodeado).
+
+Pendiente documentado (no bloquea paper): #14 TOCTOU multi-proceso
+(preflight+buy entre API y MCP no serializado; seguimiento: lock de fichero o
+proceso ejecutor único).
+
+### Verificación final
+- **203 tests passed** (197 + 6 de regresión de los fixes: status-no-activa,
+  dispatch-garbage, cuenta-ROT-rechazada, exposición-manual, pnl-del-día,
+  token-gate 401).
+- MCP stdio re-validado post-fixes (handshake + tools/list + notificaciones).
+
+### Pendiente
+- Registrar MCP `deriv-trader` en Hermes (install quedó not_connected —
+  requiere confirmación del operador): comando
+  `.venv\Scripts\python.exe mcp_deriv\server.py`, cwd del repo.
+- B-3 live trading deploy (gate: aprobación explícita del operador).
+
+---
+
 
 ## 🧭 Fase 0 — Decisión de arquitectura de estrategias (2026-10-11)
 

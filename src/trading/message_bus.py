@@ -11,6 +11,7 @@ Provides a simple asyncio-based pub/sub system for decoupling:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 from collections import defaultdict
 from collections.abc import Callable
@@ -161,7 +162,7 @@ class MessageBus:
                 # Call specific subscribers
                 for handler in self._subscribers[event_type]:
                     try:
-                        if asyncio.iscoroutinefunction(handler):
+                        if inspect.iscoroutinefunction(handler):
                             await handler(event)
                         else:
                             handler(event)
@@ -175,7 +176,7 @@ class MessageBus:
                 # Call wildcard subscribers
                 for handler in self._wildcard_subscribers:
                     try:
-                        if asyncio.iscoroutinefunction(handler):
+                        if inspect.iscoroutinefunction(handler):
                             await handler(event)
                         else:
                             handler(event)

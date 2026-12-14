@@ -29,7 +29,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -219,7 +219,7 @@ class CapitalAllocator:
             superávit = min(self.config.min_surplus, capital_total)
             reserva = round(capital_total - superávit, 2)
 
-        date_str = datetime.utcnow().strftime("%Y-%m-%d")
+        date_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
         self.state.reset(
             capital_total=capital_total,
             reserva=reserva,

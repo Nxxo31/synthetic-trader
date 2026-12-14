@@ -93,6 +93,17 @@ const fmtTime = (ts?: string) => {
   }
 };
 
+// Timeframe (UI) -> granularity (seconds) mapping
+const TIMEFRAME_MAP: Record<string, number> = {
+  '1m': 60,
+  '5m': 300,
+  '15m': 900,
+  '30m': 1800,
+  '1h': 3600,
+  '4h': 14400,
+  '1d': 86400,
+};
+
 export default function BacktestPage() {
   const [summaries, setSummaries] = useState<BacktestSummary[]>([]);
   const [selectedFile, setSelectedFile] = useState<string>('');
@@ -100,6 +111,10 @@ export default function BacktestPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   
+  // Meta for form (strategies & symbols from API)
+  const [strategies, setStrategies] = useState<Record<string, string>>({});
+  const [symbols, setSymbols] = useState<Array<{ symbol: string; display: string; category: string }>>([]);
+
   // Form state for running new backtest
   const [formData, setFormData] = useState({
     strategy: '',
@@ -129,6 +144,23 @@ export default function BacktestPage() {
       }
     };
     fetchSummaries();
+  }, []);
+
+  // Fetch strategies and symbols for the form
+  useEffect(() => {
+    const fetchMeta = async () => {
+      try {
+        const [strategiesData, symbolsData] = await Promise.all([
+          fetchAPI<Record<string, string>>('/api/strategies'),
+          fetchAPI<Array<{ symbol: string; display: string; category: string }>>('/api/market/symbols'),
+        ]);
+        setStrategies(strategiesData || {});
+        setSymbols(symbolsData || []);
+      } catch (err) {
+        console.warn('Could not load strategies/symbols:', err);
+      }
+    };
+    fetchMeta();
   }, []);
 
   // Fetch full report when selection changes
@@ -205,7 +237,7 @@ export default function BacktestPage() {
           body: JSON.stringify({
             strategy: formData.strategy,
             symbol: formData.symbol,
-            timeframe: formData.timeframe,
+            granularity: TIMEFRAME_MAP[formData.timeframe] || 60,
             start_date: formData.startDate,
             end_date: formData.endDate,
             initial_capital: parseFloat(formData.initialCapital),
@@ -214,7 +246,8 @@ export default function BacktestPage() {
       );
 
       if (!response.ok) {
-        throw new Error(`API error: ${response.status}`);
+        const errData = await response.json().catch(() => ({}));
+        throw new Error(errData.detail || `API error: ${response.status}`);
       }
 
       const result = await response.json();
@@ -357,10 +390,11 @@ export default function BacktestPage() {
                   disabled={formLoading}
                 >
                   <option value="">Seleccionar estrategia</option>
-                  <option value="ema_crossover">EMA Crossover</option>
-                  <option value="rsi_mean_reversion">RSI Mean Reversion</option>
-                  <option value="breakout">Breakout</option>
-                  <option value="ml_ensemble">ML Ensemble</option>
+                  {Object.entries(strategies).map(([key, className]) => (
+                    <option key={key} value={key}>
+                      {key} ({className})
+                    </option>
+                  ))}
                 </select>
               </div>
             
@@ -376,14 +410,11 @@ export default function BacktestPage() {
                   disabled={formLoading}
                 >
                   <option value="">Seleccionar símbolo</option>
-                  <option value="R_10">Volatility 10 Index</option>
-                  <option value="R_25">Volatility 25 Index</option>
-                  <option value="R_50">Volatility 50 Index</option>
-                  <option value="R_75">Volatility 75 Index</option>
-                  <option value="R_100">Volatility 100 Index</option>
-                  <option value="BOOM1000">Boom 1000 Index</option>
-                  <option value="CRASH1000">Crash 1000 Index</option>
-                  <option value="STEP Index">Step Index</option>
+                  {symbols.map((s) => (
+                    <option key={s.symbol} value={s.symbol}>
+                      {s.display} ({s.symbol})
+                    </option>
+                  ))}
                 </select>
               </div>
             

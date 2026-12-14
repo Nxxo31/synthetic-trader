@@ -21,6 +21,9 @@ export function Nav() {
           <Link href="/" className="text-sm font-medium hover:text-primary transition-colors">
             Dashboard
           </Link>
+          <Link href="/live" className="text-sm font-medium hover:text-primary transition-colors">
+            Live
+          </Link>
           <Link href="/strategies" className="text-sm font-medium hover:text-primary transition-colors">
             Strategies
           </Link>
