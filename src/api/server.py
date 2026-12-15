@@ -292,6 +292,7 @@ async def run_backtest(req: BacktestRunRequest) -> BacktestRunResponse:
 
 from src.trading.kill_switch import is_killed, set_kill, clear_kill
 from src.trading.paper_execution import execute_paper_trade, TradeRefused
+from src.analysis.rolling_stats import strategy_stats
 
 
 class PaperTradeRequest(BaseModel):
@@ -494,6 +495,17 @@ async def bot_kill(reason: str = "dashboard", _: None = Depends(_require_control
 async def bot_clear_kill(_: None = Depends(_require_control_token)) -> dict:
     """Desactiva el kill switch — reanuda el trading paper."""
     return with_aliases(clear_kill())
+
+
+@app.get("/api/stats/strategies")
+async def api_strategy_stats() -> dict:
+    """Ranking de efectividad en tiempo real por estrategia/símbolo/fuente.
+
+    Fuente: ledgers ``realtime/`` (trades, manual_trades, contracts).
+    Métricas: n, win_rate, profit_factor, expectancy, sharpe, max_dd,
+    streak, edge vs break-even (payout 1.89/1.0 → 52.9%).
+    """
+    return with_aliases(strategy_stats())
 
 
 # ---------------------------------------------------------------------------

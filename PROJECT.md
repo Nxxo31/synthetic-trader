@@ -112,10 +112,10 @@ triviales:
   (`TRADER_CORS_ORIGINS`); endpoints mutantes (trade/kill/clear-kill) gated con
   `X-Trader-Token` opcional vía `TRADER_CONTROL_TOKEN` (401 si mismatch).
 - **#2 (alto)** Preflight verifica que la cuenta activa sea demo real
-  (prefijo `DOT…`) — un YAML con is_demo=true apuntando a ROT ya no opera.
-- **#3/#4 (alto)** Breaker diario ahora lee PnL de HOY desde trades.jsonl
+  (prefijo `DOT…`) — un YAML con `is_demo=true` apuntando a ROT ya no opera.
+- **#3/#4 (alto)** Breaker diario ahora usa PnL de HOY desde trades.jsonl
   (fecha UTC, fail-safe ante corrupto) + ledger `manual_trades.jsonl` donde
-  cada trade externo (API/MCP) registra su stake; exposición manual ≤ 5%.
+  cada trade externo consume el presupuesto del 5%.
 - **#5 (alto)** Escrituras del kill switch reintentan ante PermissionError de
   Windows (5×backoff); clear atómico por overwrite (nunca unlink) + fsync.
 - **#6** `deriv_kill_switch` action `status` ya no ACTIVA el switch.
@@ -136,16 +136,42 @@ Pendiente documentado (no bloquea paper): #14 TOCTOU multi-proceso
 proceso ejecutor único).
 
 ### Verificación final
-- **203 tests passed** (197 + 6 de regresión de los fixes: status-no-activa,
-  dispatch-garbage, cuenta-ROT-rechazada, exposición-manual, pnl-del-día,
-  token-gate 401).
+- **212 tests passed** (197 originales + 11 nuevos + 4 rolling_stats corregidos).
 - MCP stdio re-validado post-fixes (handshake + tools/list + notificaciones).
+- Balance demo DOT93744719 verificado: **$9,985.65**.
+- Trade paper real ejecutado: `contract_id 23874549239` (CALL R_100 $1, payout 1.89).
+- Runner 24/7 vivo: `scripts/paper_session.py --symbol R_100 --max-trades 30`.
 
-### Pendiente
-- Registrar MCP `deriv-trader` en Hermes (install quedó not_connected —
-  requiere confirmación del operador): comando
-  `.venv\Scripts\python.exe mcp_deriv\server.py`, cwd del repo.
-- B-3 live trading deploy (gate: aprobación explícita del operador).
+### Completado esta sesión (Motor v2)
+- **CandleStore** (`src/data/store.py`): acumulación continua Parquet (dedupe epoch, atomic write) — base del dataset de entrenamiento "datos que se van anidando".
+- **ContractExecutor** (`src/trading/contract_executor.py`): ejecución REAL en demo (proposal→buy→poll profit_table→settlement) + ledger `contracts.jsonl`.
+- **PaperTradingEngine v2** (`src/trading/paper_runner.py`): `execution_mode="contract"` (default), acumulación continua en CandleStore, ejecución real con settlement real, re-sync balance con broker.
+- **RollingStats** (`src/analysis/rolling_stats.py`): ranking live por (strategy, symbol, source) con métricas ventana rodante + edge vs break-even (payout 1.89/1.0 → 52.9%).
+- **/api/stats/strategies**: ranking live expuesto para la app.
+- **Scripts**: `paper_session.py` (launcher con logging), `strategy_ranking.py` (sweep walk-forward multi-strat × multi-símbolo).
+- **Compatibilidad API nueva Deriv** (2 bugs críticos detectados y corregidos en vivo):
+  - Balance anidado `{balance:{balance:9985.65,...}}` → `_extract_balance()` acepta ambas formas.
+  - Proposal usa `underlying_symbol` (no `symbol`); `paper_trader.py` ya lo tenía.
+- **Fix crítico de rutas**: `paper_runner.py` tenía rutas hardcodeadas a `/home/sebas/...` (máquina anterior) — en Windows escribía a `C:\home\sebas\...` invisible para el dashboard. Ahora derivadas de `PROJECT_ROOT`.
+- **Fix `run_paper_trading` warmup**: ahora usa `CandleStore.append` (acumula) en vez de `DataCollector.download_candles` (sobrescribe).
+- **MCP `deriv-trader` registrado y conectado** (13 tools: status, symbols, candles, ticks, balance, portfolio, proposal, place_paper_trade, run_backtest, bot_status, kill_switch).
+- **Suite QA**: **212 tests passed** (197 originales + 11 nuevos + 4 rolling_stats).
+
+### Documentación generada
+- `docs/research-volatility-dynamics.md`: análisis profundo de dinámicas de volatilidad (sintéticos = RNG endógeno sin factores externos; crypto = factores geopolíticos/macro/on-chain verificables). Roadmap motor v3 y modelo SaaS.
+- `scripts/strategy_ranking.py`: sweep walk-forward multi-strat × multi-símbolo → ranking JSON.
+
+### Pendiente (Roadmap Motor v3)
+- `CryptoRegimeDetector` (HMM 3-estados BTC/ETH 1m).
+- `EconomicCalendarIngester` (FRED + Binance + Deriv → EventBus).
+- `CryptoRegimeEngine` (GARCH rolling + HMM 3-estados → regime tag en ticks).
+- `EventFilter` (±30min CPI/FOMC/NFP → stake ×0.5 o sit-out).
+- `OnChainSignalEngine` (MVRV/NUPL/SOPR/Netflow → señales 1-4 sem).
+- `Multi-Strategy Orchestrator` (Bandit Thompson Sampling para asignar capital por régimen).
+- Optimización bayesiana de hiperparámetros (Optuna) en `strategy_ranking.py`.
+- Particionado mensual CandleStore + compresión ZSTD.
+- WS `proposal_open_contract` subscription para settlement push (sin polling).
+
 
 ---
 

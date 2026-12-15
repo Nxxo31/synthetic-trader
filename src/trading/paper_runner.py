@@ -42,6 +42,10 @@ from src.risk.circuit_breaker import CircuitBreaker, CircuitBreakerConfig
 from src.risk.capital_allocator import CapitalAllocator, CapitalAllocatorConfig
 from src.analysis.recommender import Recommender
 from src.trading.strategy_factory import create_strategy
+from src.trading.contract_executor import ContractExecutor
+from src.data.store import CandleStore
+
+DERIV_MIN_STAKE = 0.35  # mínimo de Deriv para contratos sintéticos
 
 logger = logging.getLogger(__name__)
 
@@ -151,10 +155,22 @@ class PaperTradingEngine:
         max_trades: int = 30,
         score_threshold: float = SCORE_THRESHOLD,
         strategy_name: str = "auto",
+        execution_mode: str = "contract",
     ) -> None:
         self.symbol = symbol
         self.max_trades = max_trades
         self.score_threshold = score_threshold
+        # execution_mode: "contract" = coloca contratos binarios REALES en la
+        # cuenta demo y registra el PnL del broker (payout 1.89/1.0);
+        # "simulated" = simulación local TP/SL con ticks (semántica scalp,
+        # legado). El modo contract alimenta las estadísticas reales.
+        if execution_mode not in ("contract", "simulated"):
+            raise ValueError(f"execution_mode inválido: {execution_mode}")
+        self.execution_mode = execution_mode
+        # Acumulación continua de velas → dataset de entrenamiento que crece
+        # mientras el bot opera (data/candles/{symbol}_candles_{g}s.parquet).
+        self.store = CandleStore(_PROJECT_ROOT / "data")
+        self.contract_executor = ContractExecutor()
         # Resolve ``"auto"`` → correct strategy key for this symbol's family.
         # This is the default: each instrument gets the strategy that matches
         # its price-generation process (R_100 → volatility, RB100 → range
@@ -297,15 +313,24 @@ class PaperTradingEngine:
         # Initialize Capital Allocator for the day
         self.allocator.reset_daily(capital_total=self.balance)
 
-        # 1. Warmup: download historical candles
+        # 1. Warmup: descarga históricas y las ACUMULA en el CandleStore
+        # (DataCollector.download_candles sobrescribía el parquet — destruía
+        # el dataset acumulado; ahora el store hace merge por epoch).
         logger.info("Downloading %d candles for warmup...", WARMUP_CANDLES)
-        from src.data.collector import DataCollector
-        collector = DataCollector(client)
-        self.candles = await collector.download_candles(
+        warmup = await client.ticks_history(
             symbol=self.symbol,
             count=WARMUP_CANDLES,
+            style="candles",
             granularity=CANDLE_GRANULARITY,
         )
+        warm_df = pd.DataFrame(warmup.get("candles", []))
+        if not warm_df.empty:
+            warm_df["epoch"] = pd.to_numeric(warm_df["epoch"])
+            warm_df["datetime"] = pd.to_datetime(warm_df["epoch"], unit="s")
+            self.candles = self.store.append(
+                self.symbol, CANDLE_GRANULARITY, warm_df
+            )
+            logger.info("CandleStore: dataset acumulado %d velas", len(self.candles))
         logger.info("Warmup complete: %d candles", len(self.candles))
 
         # 2. Get current balance
@@ -443,9 +468,11 @@ class PaperTradingEngine:
                         new_df = pd.DataFrame(new_candles)
                         new_df["epoch"] = pd.to_numeric(new_df["epoch"])
                         new_df["datetime"] = pd.to_datetime(new_df["epoch"], unit="s")
-                        self.candles = pd.concat([self.candles, new_df]).drop_duplicates(
-                            subset=["epoch"]
-                        ).sort_values("epoch").reset_index(drop=True)
+                        # v2: acumula en el dataset persistente (dedupe por
+                        # epoch) — los datos anidan para el análisis
+                        self.candles = self.store.append(
+                            self.symbol, CANDLE_GRANULARITY, new_df
+                        )
                     # Fetch succeeded → this is a known-good snapshot.
                     if not self.candles.empty:
                         self._last_valid_candles = self.candles.copy()
@@ -572,19 +599,26 @@ class PaperTradingEngine:
             logger.error("Could not write halt alert: %s", e)
 
     async def _execute_signal(self, client: DerivClient, signal: Signal) -> None:
-        """Ejecuta una signal en la cuenta demo."""
+        """Ejecuta una signal en la cuenta demo.
+
+        Modo "contract": coloca contrato binario real (payout 1.89/1.0) y espera
+        settlement real del broker — PnL real del broker, semántica de ejecución
+        binaria (payout 1.89/1.0 ⇒ break-even ≈ 52.9%).
+
+        Modo "simulated": simulación local TP/SL con ticks live (semántica scalp
+        legado, legacy). Mantiene compatibilidad para pruebas comparativas.
+        """
         # Check risk manager
         can, reason = self.risk_manager.can_trade()
         if not can:
             logger.info("Trade skipped: %s", reason)
             return
 
-        # Calculate position size
+        # Calculate position size (risk in dollars for the SL/TP sim)
         win_prob = self.strategy.get_win_probability(signal)
         win_amount = abs(signal.take_profit - signal.entry_price)
         loss_amount = abs(signal.entry_price - signal.stop_loss)
 
-        # Get ATR ratio from signal metadata for volatility multiplier
         atr_ratio = signal.metadata.get("atr_ratio", 1.0)
         vol_mult = 1.0 + max(0.0, (atr_ratio - 1.0))
 
@@ -598,13 +632,11 @@ class PaperTradingEngine:
             logger.info("No edge — Kelly returned 0")
             return
 
-        # Generate recommendation
         rec = self.recommender.generate_recommendation(
             signal, signal.confidence, size, self.circuit_breaker, self.balance
         )
         logger.info("RECOMMENDATION: %s", rec)
 
-        # Create paper trade record
         trade = PaperTrade(
             timestamp=datetime.now(timezone.utc).isoformat(),
             direction=signal.type.value,
@@ -616,18 +648,52 @@ class PaperTradingEngine:
             score=signal.confidence,
         )
 
-        # In paper trading, we simulate the trade outcome
-        # (in live: send proposal → buy → monitor → sell)
-        # For demo, we use the historical candle data to simulate
-        pnl, exit_reason, exit_price = await self._simulate_paper_trade(
-            client, signal, size
-        )
+        if self.execution_mode == "contract":
+            # --- MODO CONTRACT: ejecución REAL en demo ---
+            # Duración del contrato: respeta la intención de la signal (15m max)
+            duration_s = min(max(signal.duration_seconds, 60), 3600)  # 1m-1h
+            stake = min(size, self.balance * 0.02)  # cap 2% del balance
+            if stake < DERIV_MIN_STAKE:
+                logger.info("Stake %.2f < mínimo %.2f → salto trade", stake, DERIV_MIN_STAKE)
+                return
+            receipt = await self.contract_executor.place(
+                client, self.symbol, signal.type.value, stake,
+                duration_s=min(max(signal.duration_seconds, 60), 3600),
+                strategy_ref=self.strategy_name,
+            )
+            contract_id = receipt["contract_id"]
+            logger.info("Contract placed: %s (stake=%.2f)", contract_id, stake)
+            result = await self.contract_executor.wait_settlement(
+                client, receipt["contract_id"], duration_s=duration_s
+            )
+            pnl = result.get("pnl") or 0.0
+            won = result.get("won")
+            if won is True:
+                exit_reason = "CONTRACT_WON"
+            elif won is False:
+                exit_reason = "CONTRACT_LOST"
+            else:
+                exit_reason = "PENDING"
+            exit_price = result.get("sell_price", 0.0)
+            trade.contract_id = str(receipt["contract_id"])
+
+            # Re-sincronizar balance con el broker (tras settlement)
+            try:
+                bal = await client.balance()
+                self.balance = float(bal.get("balance", {}).get("balance", self.balance))
+            except Exception:
+                self.balance += pnl  # fallback al PnL local
+        else:
+            # Modo simulated: simulación local TP/SL (legacy)
+            pnl, exit_reason, exit_price = await self._simulate_paper_trade(
+                client, signal, size
+            )
 
         trade.pnl = pnl
         trade.exit_reason = exit_reason
         trade.exit_price = exit_price
         trade.status = "WON" if pnl > 0 else "LOST"
-        trade.duration_seconds = 60  # approximate
+        trade.duration_seconds = duration_s if self.execution_mode == "contract" else 60
 
         self.balance += pnl
         self.risk_manager.record_trade(pnl, self.balance)
@@ -636,19 +702,17 @@ class PaperTradingEngine:
             current_balance=self.balance,
             starting_balance=self.starting_balance,
         )
-        # Record P&L in Capital Allocator for surplus tracking
         self.allocator.record_trade(pnl)
 
         self.trades.append(trade)
-        self.today_trades.append(trade.to_dict())  # Track for daily report
-        self._write_realtime_trade(trade.to_dict())  # Write to realtime trades file
+        self.today_trades.append(trade.to_dict())
+        self._write_realtime_trade(trade.to_dict())
         logger.info(
             "Trade #%d: %s %s | Entry: %.2f | Exit: %.2f | P&L: $%.4f | %s",
             len(self.trades), trade.direction, self.symbol,
             trade.entry_price, trade.exit_price, pnl, trade.status
         )
 
-        # Save trade to JSON incrementally
         self._save_report()
 
     async def _simulate_paper_trade(
