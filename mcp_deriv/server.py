@@ -199,12 +199,15 @@ async def tool_get_ticks(params: dict) -> dict:
 
 
 async def tool_get_balance(_: dict) -> dict:
+    from src.trading.paper_execution import _extract_balance
     cfg = _require_trading()
     client = DerivClient(cfg)
     await client.connect()
     try:
         resp = await client.balance()
-        return {"balance": resp.get("balance"), "currency": resp.get("currency"),
+        nested = resp.get("balance") if isinstance(resp.get("balance"), dict) else {}
+        return {"balance": _extract_balance(resp),
+                "currency": nested.get("currency") if nested else resp.get("currency"),
                 "account": cfg.account_id, "demo": cfg.is_demo}
     finally:
         # disconnect() must never mask the tool's original result/error

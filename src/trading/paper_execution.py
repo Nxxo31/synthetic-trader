@@ -50,6 +50,22 @@ class TradeRefused(Exception):
     """Pre-trade risk refusal — raised before any broker contact."""
 
 
+def _extract_balance(resp: dict) -> float:
+    """Extract the numeric balance from a `balance` WS response.
+
+    The NEW Deriv API nests the payload: {"balance": {"balance": 9985.65,
+    "currency": "USD", ...}} — the old API returned a flat number. Accept
+    both shapes (same nesting pattern as history.prices, commit ea960de).
+    """
+    raw = resp.get("balance", resp.get("balance_value", 0))
+    if isinstance(raw, dict):
+        raw = raw.get("balance", raw.get("balance_value", 0))
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def _today_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%d")
 
@@ -186,7 +202,7 @@ async def execute_paper_trade(
         await client.connect()
         try:
             balance_resp = await client.balance()
-            balance = float(balance_resp.get("balance", 0))
+            balance = _extract_balance(balance_resp)
             stake_cap = balance * MAX_STAKE_PCT if balance > 0 else REFERENCE_CAPITAL * MAX_STAKE_PCT
             if stake > stake_cap:
                 raise TradeRefused(
@@ -210,7 +226,9 @@ async def execute_paper_trade(
                 "currency": "USD",
                 "duration": duration,
                 "duration_unit": duration_unit,
-                "symbol": symbol,
+                # NEW Deriv API: proposal valida `underlying_symbol` (no `symbol`)
+                # — verificado en vivo 2026-12-14 (id real, payout 1.89/1.0)
+                "underlying_symbol": symbol,
             })
             prop = proposal.get("proposal", {})
 

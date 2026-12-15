@@ -101,10 +101,15 @@ SCORE_THRESHOLD = 0.35
 # Granularidad de candles (segundos)
 CANDLE_GRANULARITY = 60
 
-# Rutas de archivos en tiempo real para compartir estado con el API y WebSocket
-REALTIME_STATE_FILE = "/home/sebas/proyectos/synthetic-trader/realtime/paper_state.json"
-EQUITY_FILE = "/home/sebas/proyectos/synthetic-trader/realtime/equity.jsonl"
-TRADES_FILE = "/home/sebas/proyectos/synthetic-trader/realtime/trades.jsonl"
+# Rutas de archivos en tiempo real para compartir estado con el API y WebSocket.
+# Derivadas del proyecto (host-agnostic) — antes hardcodeadas a
+# /home/sebas/proyectos/... (máquina anterior) y en Windows escribían a
+# C:\home\sebas\... donde el API/dashboard jamás las leía.
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+_REALTIME_DIR = _PROJECT_ROOT / "realtime"
+REALTIME_STATE_FILE = str(_REALTIME_DIR / "paper_state.json")
+EQUITY_FILE = str(_REALTIME_DIR / "equity.jsonl")
+TRADES_FILE = str(_REALTIME_DIR / "trades.jsonl")
 
 # Consecutive reconnect failures before a clean halt + dashboard alert.
 MAX_RECONNECT_FAILURES_GLOBAL = 5

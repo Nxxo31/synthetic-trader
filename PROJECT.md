@@ -68,6 +68,40 @@ switch), chart de velas en vivo (polling 5s, recharts), panel trade paper
   deriv_get_candles R_100 → 5 velas reales del WS público Deriv.
 - Token Deriv: `DERIV_API_TOKEN` (pat_…) + `DERIV_APP_ID=1089` presentes en el
   entorno global (`.env` local del repo no existe; no se fabrican credenciales).
+  **⚠️ 2026-12-14: token anterior EXPIRADO** → reemplazado por el operador en
+  `.env` del proyecto (git-ignorado, precede al entorno global vía
+  `load_dotenv(override=True)`). Verificado: balance demo DOT93744719
+  **$9,985.65**.
+
+**Compatibilidad con la API nueva de Deriv (2 bugs en vivo):**
+- Balance anidado: la API nueva devuelve `balance: {balance: 9985.65, …}`
+  (objeto), no número plano → `_extract_balance()` acepta ambas formas
+  (mismo patrón que history.prices, commit ea960de).
+- Proposal: la API nueva valida **`underlying_symbol`** (no `symbol`; enviar
+  ambos falla) → corregido en `paper_execution.py`; `paper_trader.py` ya lo
+  tenía. Proposal real verificada: R_100 CALL 60s → payout 1.89/1.0.
+
+**Trade paper real de prueba: `contract_id 23874549239`** — CALL R_100 $1
+60s ejecutado vía MCP con todos los gates activos (kill switch, DOT check,
+stake cap, ledger).
+
+**Runner 24/7 arrancado en este host** (`scripts/paper_session.py --symbol
+R_100 --max-trades 30`):
+- Bug crítico corregido: `paper_runner.py` tenía rutas **hardcodeadas a
+  `/home/sebas/proyectos/...`** (máquina anterior) — en Windows escribía a
+  `C:\home\sebas\...` y el API/dashboard jamás leería el estado. Ahora
+  derivadas de `PROJECT_ROOT`.
+- `python -m src.trading.paper_runner` no tiene bloque `__main__` (módulo
+  importable, no ejecutable) → launcher `scripts/paper_session.py` con
+  logging visible.
+- Estado verificado en vivo: `realtime/paper_state.json` (R_100 →
+  volatility auto, balance $9,986.54, is_halted false) + `equity.jsonl`
+  creciendo; loop cada 10s.
+
+### Pendiente
+- Runner con `--max-trades 30` (diseño de sesión): para 24/7 puro usar el
+  supervisor `scripts/paper_247.py` (lanza `src.main`/TradingEngine) o
+  re-lanzar `paper_session.py` al terminar; evaluar unificar engines.
 
 ### Code review (gate, 2026-12-14) — 19 hallazgos triados y corregidos
 Revisión delegada sobre las superficies de riesgo (kill_switch, paper_execution,
