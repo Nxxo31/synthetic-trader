@@ -1,0 +1,22 @@
+fix(trading): minimo de stop_loss escalado por stake + timeout de settlement
+
+Descubierto con proposals reales contra el broker (2026-12-18):
+
+1. El stop_loss minimo de un contrato multiplier NO es 0.10 fijo — escala con
+   el stake (~1.22% del stake, redondeado a centavos):
+     stake  2.00 → sl_min 0.10   sl_max  1.80
+     stake 10.00 → sl_min 0.13   sl_max  9.00
+     stake 47.19 → sl_min 0.58   sl_max 42.47
+   Con stake alto, Boom/Crash fallaban en CADA intento con
+   'Enter an amount equal to or higher than 0.58.' y la sesion se quedaba sin
+   operaciones. El clamp ahora aplica el minimo real medido.
+
+2. wait_settlement expiraba su deadline antes de que el broker liquidara:
+   un contrato binario de 900s devolvia PENDING con pnl=None tras 180s de
+   espera. El timeout ahora cubre el vencimiento (duration + 300s).
+
+3. Si el WebSocket se cae durante la espera del settlement (el OTP de Deriv
+   dura 120s), profit_table lanzaba RuntimeError y abortaba el trade. Ahora se
+   reconecta y reintenta.
+
+Tests: 94 passed (22 en test_contract_types.py, con los limites medidos).

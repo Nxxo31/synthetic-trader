@@ -811,6 +811,7 @@ class PaperTradingEngine:
             result = await self.contract_executor.wait_settlement(
                 client, receipt["contract_id"], duration_s=duration_s,
                 expiry_kind=receipt.get("expiry_kind", EXPIRY_BINARY),
+                timeout_s=duration_s + 300.0,
             )
             pnl = result.get("pnl") or 0.0
             won = result.get("won")

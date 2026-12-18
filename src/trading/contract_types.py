@@ -24,6 +24,7 @@ contratos lo consulta; ningún otro sitio hardcodea tipos de contrato.
 from __future__ import annotations
 
 import logging
+import math
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -51,16 +52,33 @@ MULTIPLIERS_BY_FAMILY: dict[str, tuple[int, ...]] = {
 # Límites de stake reportados por ``validation_params`` de un multiplier.
 MULT_MIN_STAKE = 1.00
 MULT_MAX_STAKE = 1000.00
-# stop_loss / take_profit se expresan como PnL en USD. El broker valida:
-#   stop_loss  ∈ [0.10, 0.90 × stake]
+# take_profit / stop_loss se expresan como PnL en USD. El broker valida:
 #   take_profit ∈ [0.10, 50 × stake]
-MULT_MIN_ORDER = 0.10
-MULT_SL_MAX_RATIO = 0.90
-MULT_TP_MAX_RATIO = 50.0
+#   stop_loss  ∈ [max(0.10, ceil2(stake × 0.0123)), 0.90 × stake]
+#
+# El mínimo del stop_loss ESCALA con el stake — medido contra el broker el
+# 2026-12-18 con proposals reales sobre CRASH1000 ×100:
+#
+#   stake   2.00 → sl_min 0.10   sl_max  1.80
+#   stake  10.00 → sl_min 0.13   sl_max  9.00
+#   stake  47.19 → sl_min 0.58   sl_max 42.47
+#
+# Usar un 0.10 fijo producía el rechazo 'Enter an amount equal to or higher
+# than 0.58.' en cada intento de las estrategias Boom/Crash con stake alto.
+MULT_TP_MIN_ORDER = 0.10
+MULT_SL_MIN_ORDER = 0.10
+MULT_SL_MIN_RATIO = 0.0122     # stop_loss mínimo ≈ 1.22% del stake
+MULT_SL_MAX_RATIO = 0.90       # stop_loss máximo = 90% del stake
+MULT_TP_MAX_RATIO = 50.0       # take_profit máximo = 50× el stake
 
 BINARY_MIN_STAKE = 0.35
 BINARY_MIN_DURATION_S = 15
 BINARY_MAX_DURATION_S = 86400
+
+
+def _ceil_to_cents(value: float) -> float:
+    """Redondea hacia arriba a centavos (el broker exige múltiplos de 0.01)."""
+    return math.ceil(value * 100 - 1e-9) / 100
 
 
 @dataclass(frozen=True)
@@ -103,13 +121,28 @@ class ContractSpec:
     ) -> tuple[float, float]:
         """Ajusta TP/SL (USD) a los rangos que valida el broker.
 
-        Devuelve ``(take_profit, stop_loss)`` con ambos ≥ 0.10 y dentro del
-        máximo permitido para el stake dado.
+        El mínimo del stop_loss escala con el stake (ver constantes del
+        módulo). Si el stop_loss solicitado queda por debajo de ese mínimo,
+        se eleva — pero sólo hasta el máximo permitido: si el mínimo y el
+        máximo se invierten (stake muy pequeño), se devuelve el stop_loss
+        original para que el broker emita su propio error en vez de
+        colocar una orden inválida.
         """
+        stake = max(float(stake), 0.01)
         tp_max = min(MULT_TP_MAX_RATIO * stake, MULT_MAX_STAKE)
         sl_max = min(MULT_SL_MAX_RATIO * stake, MULT_MAX_STAKE)
-        tp = min(max(float(take_profit), MULT_MIN_ORDER), tp_max)
-        sl = min(max(float(stop_loss), MULT_MIN_ORDER), sl_max)
+        sl_min = max(
+            MULT_SL_MIN_ORDER,
+            _ceil_to_cents(stake * MULT_SL_MIN_RATIO),
+        )
+
+        tp = min(max(float(take_profit), MULT_TP_MIN_ORDER), tp_max)
+        sl = min(max(float(stop_loss), sl_min), sl_max)
+
+        if sl_min > sl_max:
+            # Rango invertido: el broker decidirá con su propio mensaje.
+            sl = float(stop_loss)
+
         return round(tp, 2), round(sl, 2)
 
 

@@ -88,20 +88,37 @@ def test_invalid_direction_raises() -> None:
 
 
 def test_clamp_order_amounts_respects_broker_bounds() -> None:
-    """stop_loss ∈ [0.10, 0.90×stake]; take_profit ∈ [0.10, 50×stake]."""
+    """Los límites del broker, medidos con proposals reales (2026-12-18).
+
+    stake  2.00 → sl ∈ [0.10,  1.80]
+    stake 10.00 → sl ∈ [0.13,  9.00]
+    stake 47.19 → sl ∈ [0.58, 42.47]
+
+    El mínimo del stop_loss ESCALA con el stake (~1.23%): un 0.10 fijo
+    hacía fallar cada propuesta de Boom/Crash con stake alto.
+    """
     spec = resolve_spec("CRASH1000")
 
     tp, sl = spec.clamp_order_amounts(stake=10.0, take_profit=5.0, stop_loss=3.0)
     assert tp == 5.0
     assert sl == 3.0
 
-    # stop_loss por encima del máximo → recortado
+    # stop_loss por encima del máximo → recortado a 0.90 × stake
     tp, sl = spec.clamp_order_amounts(stake=10.0, take_profit=5.0, stop_loss=50.0)
-    assert sl == 9.0  # 0.90 × 10
+    assert sl == 9.0
 
-    # por debajo del mínimo → elevado
+    # stop_loss por debajo del mínimo escalado → elevado
     tp, sl = spec.clamp_order_amounts(stake=10.0, take_profit=0.01, stop_loss=0.01)
     assert tp == 0.10
+    assert sl == 0.13
+
+    # stake grande: el mínimo sube a 0.58 (valor medido en el broker)
+    tp, sl = spec.clamp_order_amounts(stake=47.19, take_profit=0.48, stop_loss=0.32)
+    assert tp == 0.48
+    assert sl == 0.58
+
+    # stake pequeño: el mínimo vuelve al suelo de 0.10
+    tp, sl = spec.clamp_order_amounts(stake=2.0, take_profit=0.01, stop_loss=0.01)
     assert sl == 0.10
 
 

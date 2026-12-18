@@ -172,7 +172,11 @@ class ContractExecutor:
         mayor.
         """
         is_multiplier = expiry_kind == EXPIRY_MULTIPLIER
-        default_timeout = 900.0 if is_multiplier else 180.0
+        # El timeout debe cubrir el vencimiento del contrato: un binario de
+        # 900s necesita >900s de espera, no los 180s por defecto (antes
+        # expiraba el deadline antes de que el broker liquidara y el trade
+        # quedaba como PENDING con pnl=None).
+        default_timeout = 1800.0 if is_multiplier else float(duration_s) + 300.0
         timeout_s = max(timeout_s, default_timeout)
 
         # Espera base hasta el vencimiento + margen de settlement del broker
@@ -195,6 +199,19 @@ class ContractExecutor:
                 tx = self._find_transaction(resp, contract_id)
             except DerivAPIError as e:
                 logger.warning("Contract %s: profit_table failed: %s", contract_id, e)
+                tx = None
+            except (RuntimeError, ConnectionError, OSError) as e:
+                # El WebSocket se cayó durante la espera del settlement (el
+                # OTP de Deriv dura 120s y una sesión con contrato abierto
+                # puede sobreviverlo). Se reconecta y se reintenta.
+                logger.warning(
+                    "Contract %s: WS caído durante settlement (%s) — reconectando",
+                    contract_id, e,
+                )
+                try:
+                    await client.reconnect(max_attempts=3)
+                except Exception as re_exc:
+                    logger.warning("Contract %s: reconexión falló: %s", contract_id, re_exc)
                 tx = None
 
             if tx is not None:
