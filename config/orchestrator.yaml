@@ -1,0 +1,113 @@
+orchestrator:
+  total_capital: 10000.0
+  min_allocation_pct: 0.05
+  max_allocation_pct: 0.40
+  rebalance_interval_min: 15
+
+  # ── Estrategias activas ────────────────────────────────────────────────
+  # Símbolos verificados contra `contracts_for` + `proposal` en la API nueva
+  # (developers.deriv.com) el 2026-12-18. Notas de familia:
+  #
+  #   * R_*, 1HZ*V, stpRNG*, JD* → CALL/PUT con duración (binary).
+  #   * RB*, BOOM*, CRASH*        → NO aceptan CALL/PUT. Sólo MULTUP/MULTDOWN
+  #                                 con `limit_order` (TP/SL del broker).
+  #     El executor resuelve el tipo correcto por familia — ver
+  #     src/trading/contract_types.py.
+  #
+  # score_threshold: 0.20 en las estrategias con umbral propio alto (volatility,
+  # volatility_v3, drift_boom_crash) para que la sesión produzca muestra
+  # estadística; 0.35 en breakout/aggressive_breakout (su scorer ya es estricto).
+  #
+  strategies:
+    - id: r100_volatility
+      symbol: R_100
+      family: volatility
+      strategy: volatility
+      enabled: true
+      max_trades: 100
+      score_threshold: 0.20
+      execution_mode: "contract"
+
+    - id: r50_volatility_v2
+      symbol: R_50
+      family: volatility
+      strategy: volatility_v2
+      enabled: true
+      max_trades: 100
+      score_threshold: 0.20
+      execution_mode: "contract"
+
+    - id: r100_volatility_v3
+      symbol: R_100
+      family: volatility
+      strategy: volatility_v3
+      enabled: true
+      max_trades: 100
+      score_threshold: 0.20
+      execution_mode: "contract"
+
+    - id: r100_breakout
+      symbol: R_100
+      family: volatility
+      strategy: breakout
+      enabled: true
+      max_trades: 100
+      score_threshold: 0.35
+      execution_mode: "contract"
+
+    - id: r100_aggressive
+      symbol: R_100
+      family: volatility
+      strategy: aggressive_breakout
+      enabled: true
+      max_trades: 100
+      score_threshold: 0.35
+      execution_mode: "contract"
+
+    - id: stprng_step_index
+      symbol: stpRNG
+      family: step_index
+      strategy: step_index
+      enabled: true
+      max_trades: 100
+      score_threshold: 0.20
+      execution_mode: "contract"
+
+    - id: rb100_breakout
+      symbol: RB100
+      family: range_break
+      strategy: breakout
+      enabled: true
+      max_trades: 100
+      score_threshold: 0.35
+      execution_mode: "contract"
+
+    - id: boom1000_drift
+      symbol: BOOM1000
+      family: boom_crash
+      strategy: drift_boom_crash
+      enabled: true
+      max_trades: 100
+      score_threshold: 0.20
+      execution_mode: "contract"
+
+    - id: crash1000_drift
+      symbol: CRASH1000
+      family: boom_crash
+      strategy: drift_boom_crash
+      enabled: true
+      max_trades: 100
+      score_threshold: 0.20
+      execution_mode: "contract"
+
+  regime:
+    boom_spike_threshold: 0.01
+    crash_spike_threshold: -0.01
+    range_channel_max_pct: 0.001
+    volatility_atr_ratio_min: 1.3
+    # Símbolos observados por el detector de régimen (velas públicas, sin auth)
+    monitor_symbols:
+      - R_100
+      - BOOM1000
+      - CRASH1000
+      - RB100

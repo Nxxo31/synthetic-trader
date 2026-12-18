@@ -22,8 +22,8 @@ class RiskConfig:
     """Risk configuration parameters.
 
     Attributes:
-        max_position_pct: Maximum portfolio percentage per trade (default 2.0%).
-        max_daily_loss_pct: Maximum daily loss as portfolio percentage (default 5.0%).
+        max_position_pct: Maximum portfolio percentage per trade (default 0.5%).
+        max_daily_loss_pct: Maximum daily loss as portfolio percentage (default 2.0%).
         max_trades_per_day: Maximum number of trades per day (default 10).
         use_kelly: Si True, usa dimensionamiento Kelly dinámico. Si False, usa
             position size fijo basado en riesgo fijo por trade.
@@ -31,20 +31,20 @@ class RiskConfig:
             (default 0.6).
     """
 
-    max_position_pct: float = 0.02      # 2% per trade
-    max_daily_loss_pct: float = 0.05    # 5% daily loss limit
-    max_trades_per_day: int = 10        # Max trades per day
-    use_kelly: bool = True              # Kelly dimensionamiento activo
-    confidence_threshold: float = 0.6   # Min confidence to enter trade
+    max_position_pct: float = 0.005      # 0.5% per trade (conservador)
+    max_daily_loss_pct: float = 0.02     # 2% daily loss limit (conservador)
+    max_trades_per_day: int = 10         # Max trades per day
+    use_kelly: bool = True               # Kelly dimensionamiento activo
+    confidence_threshold: float = 0.6    # Min confidence to enter trade
 
     # Legacy field names (pre Sept-2026 rewrite) used by `RiskManager`,
     # `backtest/engine.py` and the risk test-suite. Kept in sync by default
     # with the fields above; explicit values override. Both sets coexist so
     # old and new call sites share one config object.
-    max_risk_per_trade: float = 0.015
-    max_daily_drawdown: float = 0.05
-    circuit_breaker_losses: int = 5
-    kelly_fraction: float = 0.25
+    max_risk_per_trade: float = 0.005    # 0.5% per trade (conservador)
+    max_daily_drawdown: float = 0.02     # 2% daily drawdown (conservador)
+    circuit_breaker_losses: int = 3      # Halt tras 3 losses consecutivas (estricto)
+    kelly_fraction: float = 0.10         # Tenth-Kelly (ultra-conservador)
     initial_capital: float = 10000.0
 
     def validate(self) -> list[str]:
@@ -282,6 +282,7 @@ class DailyStats:
     pnl: float = 0.0
     starting_balance: float = 0.0
     current_balance: float = 0.0
+    peak_balance: float = 0.0  # High water mark for correct drawdown calc
     consecutive_losses: int = 0
     halted: bool = False
     halt_reason: str = ""
@@ -329,6 +330,7 @@ class RiskManager:
             date=today_str,
             starting_balance=balance,
             current_balance=balance,
+            peak_balance=balance,
         )
         self._is_halted = False
         self._halt_reason = ""
@@ -345,10 +347,10 @@ class RiskManager:
         if self.today.trades >= self.max_trades_per_day:
             return False, f"Max trades per day reached ({self.max_trades_per_day})"
 
-        if self.today.starting_balance > 0:
+        if self.today.peak_balance > 0:
             drawdown = (
-                self.today.starting_balance - self.today.current_balance
-            ) / self.today.starting_balance
+                self.today.peak_balance - self.today.current_balance
+            ) / self.today.peak_balance
             if drawdown >= self.max_daily_drawdown:
                 self._halt(f"Daily drawdown limit reached: {drawdown:.2%}")
                 return False, self._halt_reason
@@ -454,6 +456,10 @@ class RiskManager:
         self.today.pnl += pnl
         self.today.current_balance = new_balance
 
+        # Update peak balance (high water mark) for correct drawdown calculation
+        if new_balance > self.today.peak_balance:
+            self.today.peak_balance = new_balance
+
         if pnl >= 0:
             self.today.wins += 1
             self.today.consecutive_losses = 0
@@ -462,8 +468,8 @@ class RiskManager:
             self.today.consecutive_losses += 1
 
         logger.info(
-            "Trade recorded: P&L=%.2f, Total=%d trades, W/L=%d/%d, Balance=%.2f",
-            pnl, self.today.trades, self.today.wins, self.today.losses, new_balance,
+            "Trade recorded: P&L=%.2f, Total=%d trades, W/L=%d/%d, Balance=%.2f, Peak=%.2f",
+            pnl, self.today.trades, self.today.wins, self.today.losses, new_balance, self.today.peak_balance,
         )
 
         can, reason = self.can_trade()
@@ -476,9 +482,9 @@ class RiskManager:
             return {"error": "No daily stats"}
 
         drawdown = (
-            (self.today.starting_balance - self.today.current_balance)
-            / self.today.starting_balance
-            if self.today.starting_balance > 0
+            (self.today.peak_balance - self.today.current_balance)
+            / self.today.peak_balance
+            if self.today.peak_balance > 0
             else 0.0
         )
         win_rate = self.today.wins / self.today.trades if self.today.trades > 0 else 0.0
@@ -491,6 +497,7 @@ class RiskManager:
             "win_rate": round(win_rate, 4),
             "pnl": round(self.today.pnl, 2),
             "drawdown": round(drawdown, 4),
+            "peak_balance": round(self.today.peak_balance, 2),
             "consecutive_losses": self.today.consecutive_losses,
             "halted": self._is_halted,
             "halt_reason": self._halt_reason,

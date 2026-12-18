@@ -23,16 +23,43 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-KILL_FLAG_FILE = PROJECT_ROOT / "realtime" / "kill_switch.json"
+# Permite override via env var (para sesiones aisladas).
+# Se resuelve en cada llamada — no al import — porque ``scripts/paper_session.py``
+# fija KILL_FLAG_FILE DESPUÉS de que el módulo ya fue importado por otro
+# proceso (o por el propio runner vía import diferido). Resolverlo al import
+# dejaba a todas las sesiones compartiendo el flag global y elaislamiento
+# por --state-dir era ficticio.
+_DEFAULT_KILL_FLAG_FILE = PROJECT_ROOT / "realtime" / "kill_switch.json"
+
+# Constante de módulo — se mantiene por compatibilidad con los tests que la
+# monkeypatchean (tests/test_deriv_mcp_and_live.py). La resolución real la
+# hace ``kill_flag_file()``, que prioriza la variable de entorno para que el
+# aislamiento por sesión (``--state-dir``) no dependa del orden de import.
+KILL_FLAG_FILE = Path(os.environ.get("KILL_FLAG_FILE", _DEFAULT_KILL_FLAG_FILE))
 
 _REPLACE_RETRIES = 5      # Windows: reader may hold the file open momentarily
 _REPLACE_BACKOFF_S = 0.01
 
 
+def kill_flag_file() -> Path:
+    """Ruta activa del flag file.
+
+    Prioridad: variable de entorno ``KILL_FLAG_FILE`` (aislamiento por
+    sesión) → constante de módulo (monkeypatch en tests) → default global.
+    """
+    env = os.environ.get("KILL_FLAG_FILE")
+    if env:
+        return Path(env)
+    if KILL_FLAG_FILE != _DEFAULT_KILL_FLAG_FILE:
+        return KILL_FLAG_FILE
+    return _DEFAULT_KILL_FLAG_FILE
+
+
 def _atomic_write(payload: dict) -> None:
     """Atomically write the flag payload, retrying on Windows file locks."""
-    KILL_FLAG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=str(KILL_FLAG_FILE.parent), suffix=".tmp")
+    flag_file = kill_flag_file()
+    flag_file.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=str(flag_file.parent), suffix=".tmp")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(payload, f, indent=2)
@@ -41,7 +68,7 @@ def _atomic_write(payload: dict) -> None:
         last_err: Exception | None = None
         for attempt in range(_REPLACE_RETRIES):
             try:
-                os.replace(tmp, KILL_FLAG_FILE)
+                os.replace(tmp, flag_file)
                 return
             except PermissionError as e:  # Windows: reader holds the file
                 last_err = e
@@ -78,10 +105,11 @@ def clear_kill() -> dict:
 
 def is_killed() -> dict:
     """Return the current kill state. ``{"active": False}`` when clear."""
-    if not KILL_FLAG_FILE.exists():
+    flag_file = kill_flag_file()
+    if not flag_file.exists():
         return {"active": False, "ts": datetime.now(timezone.utc).isoformat()}
     try:
-        data = json.loads(KILL_FLAG_FILE.read_text(encoding="utf-8"))
+        data = json.loads(flag_file.read_text(encoding="utf-8"))
         return data if data.get("active") else {"active": False}
     except Exception:
         # Corrupt flag → fail safe: treat as killed

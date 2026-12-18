@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -36,9 +37,43 @@ from src.connection.deriv_client import DerivClient, DerivConfig, DerivAPIError
 from src.trading.kill_switch import is_killed
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
-PAPER_STATE_FILE = PROJECT_ROOT / "realtime" / "paper_state.json"
-TRADES_FILE = PROJECT_ROOT / "realtime" / "trades.jsonl"
-MANUAL_TRADES_FILE = PROJECT_ROOT / "realtime" / "manual_trades.jsonl"
+# Rutas resueltas POR LLAMADA (no al import) — ``scripts/paper_session.py``
+# fija las variables de entorno después de que el módulo ya fue importado.
+# Resolverlas al import hacía que el aislamiento por sesión fuera ficticio:
+# todas las sesiones leían/escribieran el ledger global.
+_DEFAULT_PAPER_STATE_FILE = PROJECT_ROOT / "realtime" / "paper_state.json"
+_DEFAULT_TRADES_FILE = PROJECT_ROOT / "realtime" / "trades.jsonl"
+_DEFAULT_MANUAL_TRADES_FILE = PROJECT_ROOT / "realtime" / "manual_trades.jsonl"
+
+# Constantes de módulo — maintained por compatibilidad con los tests que las
+# monkeypatchean (tests/test_deriv_mcp_and_live.py). La resolución real la
+# hacen las funciones de abajo, que priorizan la variable de entorno para que
+# el aislamiento por sesión no dependa del orden de import.
+PAPER_STATE_FILE = Path(os.environ.get("REALTIME_STATE_FILE", _DEFAULT_PAPER_STATE_FILE))
+TRADES_FILE = Path(os.environ.get("TRADES_FILE", _DEFAULT_TRADES_FILE))
+MANUAL_TRADES_FILE = Path(os.environ.get("MANUAL_TRADES_FILE", _DEFAULT_MANUAL_TRADES_FILE))
+
+
+def _resolve(env_name: str, module_const: Path, default: Path) -> Path:
+    """Resuelve una ruta: env var → constante de módulo (tests) → default."""
+    env = os.environ.get(env_name)
+    if env:
+        return Path(env)
+    if module_const != default:
+        return module_const
+    return default
+
+
+def paper_state_file() -> Path:
+    return _resolve("REALTIME_STATE_FILE", PAPER_STATE_FILE, _DEFAULT_PAPER_STATE_FILE)
+
+
+def trades_file() -> Path:
+    return _resolve("TRADES_FILE", TRADES_FILE, _DEFAULT_TRADES_FILE)
+
+
+def manual_trades_file() -> Path:
+    return _resolve("MANUAL_TRADES_FILE", MANUAL_TRADES_FILE, _DEFAULT_MANUAL_TRADES_FILE)
 
 MAX_STAKE_PCT = 0.02          # 2% of balance per trade (hard cap)
 DAILY_LOSS_LIMIT_PCT = 0.05   # 5% daily loss circuit breaker
@@ -76,12 +111,13 @@ def _today_realized_pnl() -> float:
     Fail-safe (finding #11): an unreadable/corrupt ledger raises TradeRefused
     instead of silently disabling the breaker (fail-open).
     """
-    if not TRADES_FILE.exists():
+    ledger = trades_file()
+    if not ledger.exists():
         return 0.0
     today = _today_utc()
     total = 0.0
     try:
-        with open(TRADES_FILE, "r", encoding="utf-8") as f:
+        with open(ledger, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -100,12 +136,13 @@ def _today_realized_pnl() -> float:
 
 def _today_manual_stake() -> float:
     """Sum stakes placed TODAY via the external (API/MCP) path."""
-    if not MANUAL_TRADES_FILE.exists():
+    ledger = manual_trades_file()
+    if not ledger.exists():
         return 0.0
     today = _today_utc()
     total = 0.0
     try:
-        with open(MANUAL_TRADES_FILE, "r", encoding="utf-8") as f:
+        with open(ledger, "r", encoding="utf-8") as f:
             for line in f:
                 line = line.strip()
                 if not line:
@@ -178,8 +215,9 @@ def preflight_checks(stake: float) -> dict:
 
 def _append_manual_trade(record: dict) -> None:
     """Append one placed external trade to the shared exposure ledger."""
-    MANUAL_TRADES_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with open(MANUAL_TRADES_FILE, "a", encoding="utf-8") as f:
+    ledger = manual_trades_file()
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    with open(ledger, "a", encoding="utf-8") as f:
         f.write(json.dumps(record) + "\n")
 
 

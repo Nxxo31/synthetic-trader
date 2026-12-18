@@ -59,13 +59,10 @@ class VolatilityConfig:
     sl_atr_multiplier: float = 2.0   # wider SL — 1.5 ATR triggered instant
                                       # stops on R_100's volatile spikes
     tp_atr_multiplier: float = 3.0   # 1.5x the SL distance → positive R
-    score_threshold: float = 0.35    # raised from 0.20 — too loose for R_100
-                                      # (score 0.27 signals had NO edge). The
-                                      # paper_runner SCORE_THRESHOLD (0.50
-                                      # default) never applied to Volatility
-                                      # because it was only passed via
-                                      # SignalScorer to RangeBreak. Volatility's
-                                      # own config threshold is the live one.
+    score_threshold: float = 0.20    # restored from 0.35 — 0.35 too restrictive for live R_100
+                                      # (max possible score ~0.45, need ideal conditions).
+                                      # 0.20 allows band-touch signals (score 0.27-0.35)
+                                      # while still filtering noise.
 
 
 class VolatilityStrategy(Strategy):

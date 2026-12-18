@@ -129,7 +129,7 @@ class DriftBoomCrashConfig:
     sl_ticks: float = 120.0
     tp_ticks: float = 180.0
     tick_value: float | None = None
-    max_duration: int = 1200
+    max_duration: int = 900
     cooldown_after_spike: int = 2
     score_threshold: float = 0.35
     require_drift_confirmation: bool = True

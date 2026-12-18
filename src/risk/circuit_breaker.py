@@ -36,12 +36,14 @@ class CircuitBreakerConfig:
 @dataclass
 class CircuitBreakerState:
     """Estado interno del circuit breaker."""
+
     last_loss_time: datetime | None = None
     consecutive_losses: int = 0
     is_halted: bool = False
     halt_reason: str = ""
     halt_until: datetime | None = None  # expiración del cooldown
     last_reset_date: str = ""  # YYYY-MM-DD para reset diario
+    peak_balance: float = 0.0  # High water mark for correct drawdown calc
 
 
 class CircuitBreaker:
@@ -75,6 +77,7 @@ class CircuitBreaker:
             self.state.is_halted = False
             self.state.halt_reason = ""
             self.state.halt_until = None
+            self.state.peak_balance = 0.0  # Will be re-initialized on first trade
 
     def _calculate_cooldown_minutes(self, consecutive_losses: int) -> int:
         """Calcula minutos de cooldown basado en pérdidas consecutivas.
@@ -107,9 +110,17 @@ class CircuitBreaker:
         Args:
             loss: True si el trade fue perdedor
             current_balance: balance actual después del trade
-            starting_balance: balance inicial del día
+            starting_balance: balance inicial del día (used to init peak on first call)
         """
         self._maybe_reset_daily()
+
+        # Initialize peak_balance on first trade of the day
+        if self.state.peak_balance == 0.0:
+            self.state.peak_balance = max(starting_balance, current_balance)
+
+        # Update peak balance (high water mark)
+        if current_balance > self.state.peak_balance:
+            self.state.peak_balance = current_balance
 
         if loss:
             self.state.consecutive_losses += 1
@@ -130,10 +141,10 @@ class CircuitBreaker:
                 self.state.last_loss_time = None
 
         # Evaluar triggers
-        self._evaluate_triggers(current_balance, starting_balance)
+        self._evaluate_triggers(current_balance)
 
     def _evaluate_triggers(
-        self, current_balance: float, starting_balance: float
+        self, current_balance: float
     ) -> None:
         """Evalúa ambos triggers y actualiza estado de halt."""
         # Reset previo
@@ -165,9 +176,9 @@ class CircuitBreaker:
                     )
                     return  # Prioridad al cooldown por pérdidas consecutivas
 
-        # Trigger 2: drawdown diario
-        if starting_balance > 0:
-            drawdown = (starting_balance - current_balance) / starting_balance
+        # Trigger 2: drawdown diario (using peak_balance = high water mark)
+        if self.state.peak_balance > 0:
+            drawdown = (self.state.peak_balance - current_balance) / self.state.peak_balance
             if drawdown >= self.config.daily_drawdown_threshold:
                 self.state.is_halted = True
                 self.state.halt_reason = (

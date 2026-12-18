@@ -77,6 +77,7 @@ async def test_paper_runner_full_cycle_tp_win(tmp_path, monkeypatch):
         max_trades=1,
         strategy_name="volatility",
         score_threshold=0.35,
+        execution_mode="simulated",
     )
     engine.report_dir = tmp_path / "paper"
     engine.report_dir.mkdir(parents=True, exist_ok=True)
@@ -129,8 +130,9 @@ async def test_paper_runner_full_cycle_tp_win(tmp_path, monkeypatch):
     # Allocator got the P&L record
     alloc_state = engine.allocator.get_state()
     assert alloc_state is not None
-    # Incremental report written
-    report_file = engine.report_dir / "paper_trading_report.json"
+    # Incremental report written. El nombre incluye estrategia+símbolo para
+    # que dos sesiones concurrentes no se pisen el reporte (cambio 2026-12-18).
+    report_file = engine.report_dir / "paper_trading_report_volatility_R_100.json"
     assert report_file.exists()
     data = json.loads(report_file.read_text())
     assert data["total_trades"] == 1

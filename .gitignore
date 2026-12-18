@@ -24,6 +24,10 @@ playwright-report/
 logs/
 # Realtime state (regenerated at runtime)
 realtime/
+# Sessions paper aisladas (regenerated at runtime, una por estrategia)
+realtime_*/
+# Scripts de sweep legacy con rutas hardcodeadas al host anterior
+strategy_*/
 # Sketches
 sketches/
 
@@ -34,6 +38,10 @@ dashboard/.next/
 dashboard/.git/
 dashboard/out/
 dashboard/build/
+
+# Reportes de runtime (se regeneran cada sesión)
+reports/daily/
+reports/strategy_ranking.json
 
 # Salidas de pytest y artefactos de scan
 pytest_output.txt

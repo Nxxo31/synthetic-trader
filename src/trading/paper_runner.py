@@ -18,6 +18,7 @@ Usage:
     python -m src.main paper
     o
     python -m src.trading.paper_runner --symbol RB100
+
 """
 from __future__ import annotations
 
@@ -43,6 +44,7 @@ from src.risk.capital_allocator import CapitalAllocator, CapitalAllocatorConfig
 from src.analysis.recommender import Recommender
 from src.trading.strategy_factory import create_strategy
 from src.trading.contract_executor import ContractExecutor
+from src.trading.contract_types import EXPIRY_BINARY, resolve_spec
 from src.data.store import CandleStore
 
 DERIV_MIN_STAKE = 0.35  # mínimo de Deriv para contratos sintéticos
@@ -60,9 +62,15 @@ logger = logging.getLogger(__name__)
 # has no channel support/resistance).
 #
 #   R_100, R_75, R_50, R_25, R_10  → "volatility"  (ATR-band mean reversion)
+#   1HZ10V..1HZ100V               → "volatility"  (volatility 1s ticks)
 #   RB100, RB200                    → "breakout"    (channel breakout)
 #   BOOM*, CRASH*                   → "drift_boom_crash"
-#   STEPT*, STE*                    → "step_index"
+#   stpRNG, stpRNG2..stpRNG5        → "step_index"
+#   JD10..JD100                     → "volatility"  (jump indices)
+#
+# NOTE: los símbolos Step en la API nueva son ``stpRNG``/``stpRNG2``... no
+# ``STEPT10`` — los nombres legacy ``STEPT*``/``STEP*`` no existen y el
+# broker responde ``Invalid symbol``.
 #
 # ``"auto"`` resolves to one of the above based on ``symbol``.  An explicit
 # strategy_name passed in always wins.
@@ -73,22 +81,13 @@ def _auto_resolve_strategy(symbol: str) -> str:
     share the ``R`` prefix).  Returns a key that exists in
     ``STRATEGY_REGISTRY``.
     """
-    sym = symbol.upper().strip()
-    if sym.startswith("RB"):
-        return "breakout"          # Range Break indices (RB100, RB200)
-    if sym.startswith("R_"):
-        return "volatility"        # Volatility indices (R_10..R_100)
-    if sym.startswith(("BOOM", "CRASH")):
-        return "drift_boom_crash"  # Boom/Crash spike indices
-    if sym.startswith(("STEPT", "STE")):
-        return "step_index"        # Step indices
-    # Unknown family — default to volatility (safest for non-channel indices).
-    logger.warning(
-        "Symbol %s doesn't match a known family; defaulting to volatility "
-        "strategy. Specify strategy_name explicitly to override.",
-        symbol,
-    )
-    return "volatility"
+    from src.trading.contract_types import resolve_family, strategy_for_family
+
+    family = resolve_family(symbol)
+    key = strategy_for_family(family)
+    logger.info("Auto-resolve %s → family=%s strategy=%s", symbol, family, key)
+    return key
+
 
 # Cuántas candles históricas para warmup
 WARMUP_CANDLES = 500
@@ -101,22 +100,147 @@ WARMUP_CANDLES = 500
 # while still filtering noise. This default is now propagated to the
 # VolatilityStrategy via explicit VolatilityConfig(score_threshold=...)
 # in the PaperTradingEngine constructor (see code below).
-SCORE_THRESHOLD = 0.35
+# 
+# 2026-12-17: Bajado a 0.20 para recopilar datos de múltiples estrategias
+# (V3 usa thresholds internos 0.40-0.55; drift_boom_crash usa sus propios).
+SCORE_THRESHOLD = 0.20
 # Granularidad de candles (segundos)
 CANDLE_GRANULARITY = 60
 
 # Rutas de archivos en tiempo real para compartir estado con el API y WebSocket.
 # Derivadas del proyecto (host-agnostic) — antes hardcodeadas a
 # /home/sebas/proyectos/... (máquina anterior) y en Windows escribían a
-# C:\home\sebas\... donde el API/dashboard jamás las leía.
+# C:\\home\\sebas\\... donde el API/dashboard jamás las leía.
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 _REALTIME_DIR = _PROJECT_ROOT / "realtime"
-REALTIME_STATE_FILE = str(_REALTIME_DIR / "paper_state.json")
-EQUITY_FILE = str(_REALTIME_DIR / "equity.jsonl")
-TRADES_FILE = str(_REALTIME_DIR / "trades.jsonl")
+# Permite override via env var (para sesiones aisladas)
+# Por defecto: archivos compartidos (legacy). Si se pasa strategy_name y symbol,
+# se generan nombres únicos: paper_state_{strategy}_{symbol}.json, etc.
+_REALTIME_STATE_FILE_DEFAULT = str(_REALTIME_DIR / "paper_state.json")
+_EQUITY_FILE_DEFAULT = str(_REALTIME_DIR / "equity.jsonl")
+_TRADES_FILE_DEFAULT = str(_REALTIME_DIR / "trades.jsonl")
+
+REALTIME_STATE_FILE = os.environ.get("REALTIME_STATE_FILE", _REALTIME_STATE_FILE_DEFAULT)
+EQUITY_FILE = os.environ.get("EQUITY_FILE", _EQUITY_FILE_DEFAULT)
+TRADES_FILE = os.environ.get("TRADES_FILE", _TRADES_FILE_DEFAULT)
+
+
+def _strategy_specific_files(strategy_name: str, symbol: str) -> tuple[str, str, str]:
+    """Resuelve las rutas de estado de la sesión.
+
+    Prioridad:
+      1. Variables de entorno explícitas (``REALTIME_STATE_FILE``,
+         ``EQUITY_FILE``, ``TRADES_FILE``) — las fija ``scripts/paper_session.py``
+         para aislar cada sesión en su propio ``--state-dir``. Es la ruta que
+         usa el orquestador multi-estrategia para leer los trades de cada
+         runner.
+      2. Si no hay override, se generan nombres únicos por estrategia+símbolo
+         bajo ``realtime/`` para que dos runners simultáneos no se pisen.
+
+    Args:
+        strategy_name: Nombre de la estrategia (ej. "breakout", "drift_boom_crash")
+        symbol: Símbolo de trading (ej. "R_100", "BOOM500")
+
+    Returns:
+        Tupla de (state_file, equity_file, trades_file).
+    """
+    env_state = os.environ.get("REALTIME_STATE_FILE")
+    env_equity = os.environ.get("EQUITY_FILE")
+    env_trades = os.environ.get("TRADES_FILE")
+    if env_state and env_equity and env_trades:
+        return (env_state, env_equity, env_trades)
+
+    safe_strategy = strategy_name.replace("_", "-")
+    safe_symbol = symbol.replace("_", "-")
+    base = _REALTIME_DIR / f"paper_{safe_strategy}_{safe_symbol}"
+    return (
+        str(base) + "_state.json",
+        str(base) + "_equity.jsonl",
+        str(base) + "_trades.jsonl",
+    )
 
 # Consecutive reconnect failures before a clean halt + dashboard alert.
 MAX_RECONNECT_FAILURES_GLOBAL = 5
+
+
+def _build_strategy_config(strategy_name: str, score_threshold: float):
+    """Construye el config de la estrategia con el umbral del runner.
+
+    Cada familia de estrategia expone su umbral en un atributo distinto
+    (``score_threshold``, ``entry_threshold``, ``mr_score_threshold`` /
+    ``tf_score_threshold`` / ``stress_score_threshold``). Sin esto, el
+    ``score_threshold`` del runner sólo llegaba a ``volatility`` y ``breakout``
+    — el resto seguía filtrando con sus defaults (0.35-0.55), que en R_100
+    deja pasar muy pocas señales.
+    """
+    from src.strategies.aggressive_breakout import AggressiveBreakoutConfig
+    from src.strategies.drift_boom_crash import DriftBoomCrashConfig
+    from src.strategies.range_break import RangeBreakConfig
+    from src.strategies.step_index import StepIndexConfig
+    from src.strategies.volatility import VolatilityConfig
+    from src.strategies.volatility_v2 import VolatilityV2Config
+    from src.strategies.volatility_v3 import VolatilityV3Config
+
+    builders = {
+        "breakout": RangeBreakConfig,
+        "range_break": RangeBreakConfig,
+        "volatility": VolatilityConfig,
+        "volatility_v2": VolatilityV2Config,
+        "volatility_v3": VolatilityV3Config,
+        "step_index": StepIndexConfig,
+        "drift_boom_crash": DriftBoomCrashConfig,
+        "aggressive_breakout": AggressiveBreakoutConfig,
+    }
+    cfg_cls = builders.get(strategy_name)
+    if cfg_cls is None:
+        return None
+
+    try:
+        if cfg_cls is AggressiveBreakoutConfig:
+            return cfg_cls(entry_threshold=score_threshold)
+        if cfg_cls in (VolatilityV2Config, VolatilityV3Config):
+            # Estas variantes filtran por régimen: el umbral base se escala
+            # desde el del runner (mr = base, tf = base + 0.05,
+            # stress = base + 0.15) manteniendo la separación entre regímenes.
+            return cfg_cls(
+                mr_score_threshold=score_threshold,
+                tf_score_threshold=score_threshold + 0.05,
+                stress_score_threshold=score_threshold + 0.15,
+            )
+        return cfg_cls(score_threshold=score_threshold)
+    except TypeError as e:
+        logger.warning(
+            "No se pudo aplicar score_threshold=%.2f al config de %s: %s",
+            score_threshold, strategy_name, e,
+        )
+        return cfg_cls()
+
+
+def _apply_score_threshold(strategy, score_threshold: float) -> None:
+    """Aplica el umbral del runner al config vivo de la estrategia.
+
+    Se ejecuta después de la construcción porque hay estrategias que
+    sobreescriben su config en ``__init__`` (RangeBreak ajusta el
+    ``SignalScorer``) o que no aceptan el kwarg (Confluence compone
+    sub-estrategias).
+    """
+    apply = getattr(strategy, "apply_score_threshold", None)
+    if callable(apply):
+        try:
+            apply(score_threshold)
+        except Exception as e:
+            logger.debug("apply_score_threshold falló: %s", e)
+
+    cfg = getattr(strategy, "config", None)
+    if cfg is None:
+        return
+    for attr in ("score_threshold", "entry_threshold"):
+        if hasattr(cfg, attr):
+            try:
+                setattr(cfg, attr, score_threshold)
+            except Exception as e:  # dataclass frozen u otro
+                logger.debug("No se pudo setear %s: %s", attr, e)
+            return
 
 
 @dataclass
@@ -181,13 +305,22 @@ class PaperTradingEngine:
             logger.info("Auto-resolved strategy: %s → %s", symbol, strategy_name)
         self.strategy_name = strategy_name
 
+        # Archivos específicos por estrategia/símbolo para aislamiento total
+        self.state_file, self.equity_file, self.trades_file = _strategy_specific_files(
+            strategy_name, symbol
+        )
+        logger.info(
+            "Strategy-specific files: state=%s, equity=%s, trades=%s",
+            self.state_file, self.equity_file, self.trades_file
+        )
+
         # Componentes del sistema
         self.risk_manager = RiskManager(RiskConfig())
         self.circuit_breaker = CircuitBreaker(CircuitBreakerConfig(
-            consecutive_losses_threshold=3,
-            daily_drawdown_threshold=0.05,
+            consecutive_losses_threshold=2,
+            daily_drawdown_threshold=0.02,
         ))
-        # Capital Allocator — divide reserva(80%) + superávit(20%)
+        # Capital Allocator — divide reserva(95%) + superávit(5%)
         self.allocator = CapitalAllocator(
             config=CapitalAllocatorConfig(),
             risk_manager=self.risk_manager,
@@ -204,38 +337,23 @@ class PaperTradingEngine:
         self.starting_balance_daily = 10000.0
         self.today_trades: list[dict[str, Any]] = []
 
-        # Multi-strategy via factory — all strategies (including "breakout")
-        # are created through the same named registry so the runner stays
-        # symbol/strategy-agnostic.  The "auto" default already resolved to a
-        # concrete key above; an explicit strategy_name is passed through
-        # unchanged.  RangeBreak gets the scorer/threshold it expects.
-        scorer = SignalScorer(entry_threshold=score_threshold)
-        if strategy_name == "breakout":
-            self.strategy = create_strategy(
-                strategy_name,
-                symbol=symbol,
-                config=RangeBreakConfig(),
-                signal_scorer=scorer,
-                score_threshold=score_threshold,
-            )
-        elif strategy_name == "volatility":
-            # VolatilityStrategy owns its own score_threshold in config.
-            # previously the runner's score_threshold (0.50 by default) was
-            # NEVER propagated — the strategy used its own default 0.20, so
-            # signals with scores 0.27-0.45 slipped through and produced 8
-            # dead-end NO_DATA trades. Pass it explicitly now.
-            from src.strategies.volatility import VolatilityConfig
-            vol_cfg = VolatilityConfig(score_threshold=score_threshold)
-            self.strategy = create_strategy(
-                strategy_name, symbol=symbol, config=vol_cfg,
-            )
-        else:
-            # Factory creates any registered strategy: confluence,
-            # step_index, drift_boom_crash — they use their own defaults.
-            self.strategy = create_strategy(strategy_name, symbol=symbol)
+        # Multi-strategy via factory — all strategies are created through the
+        # same named registry so the runner stays symbol/strategy-agnostic.
+        # El "auto" default ya resolvió a una clave concreta; un
+        # strategy_name explícito se pasa tal cual.
+        strategy_kwargs: dict = {
+            "signal_scorer": SignalScorer(entry_threshold=score_threshold),
+            "score_threshold": score_threshold,
+        }
+        built_config = _build_strategy_config(strategy_name, score_threshold)
+        if built_config is not None:
+            strategy_kwargs["config"] = built_config
+        self.strategy = create_strategy(strategy_name, symbol=symbol, **strategy_kwargs)
+        _apply_score_threshold(self.strategy, score_threshold)
         logger.info(
-            "Strategy initialized: %s → %s (symbol=%s, key=%s)",
+            "Strategy initialized: %s → %s (symbol=%s, key=%s, threshold=%.2f)",
             strategy_name, self.strategy.__class__.__name__, symbol, strategy_name,
+            score_threshold,
         )
 
         self.recommender = Recommender(capital=10000.0)
@@ -262,7 +380,7 @@ class PaperTradingEngine:
 
         # Cooldown entre señales para evitar trades duplicados en la misma vela
         self._last_signal_time: float = 0.0
-        self._signal_cooldown_seconds: float = 120.0  # 2 min entre señales
+        self._signal_cooldown_seconds: float = 10.0  # 10s entre señales (agresivo)
         # Timestamp de la última candle procesada para no procesar la misma dos veces
         self._last_candle_epoch: int = 0
 
@@ -308,11 +426,6 @@ class PaperTradingEngine:
         logger.info("Symbol: %s | Strategy: %s | Max trades: %d | Score threshold: %.2f",
                      self.symbol, self.strategy_name, self.max_trades, self.score_threshold)
 
-        # Reset daily risk
-        self.risk_manager.reset_daily(self.balance)
-        # Initialize Capital Allocator for the day
-        self.allocator.reset_daily(capital_total=self.balance)
-
         # 1. Warmup: descarga históricas y las ACUMULA en el CandleStore
         # (DataCollector.download_candles sobrescribía el parquet — destruía
         # el dataset acumulado; ahora el store hace merge por epoch).
@@ -341,6 +454,11 @@ class PaperTradingEngine:
         self.recommender.capital = self.balance
         logger.info("Demo balance: $%.2f", self.balance)
 
+        # Reset daily risk with ACTUAL demo balance
+        self.risk_manager.reset_daily(self.balance)
+        # Initialize Capital Allocator for the day
+        self.allocator.reset_daily(capital_total=self.balance)
+
         self.is_running = True
 
         # 3. Main loop: subscribe to ticks, aggregate candles, generate signals
@@ -355,8 +473,8 @@ class PaperTradingEngine:
 
         # 6. Clear realtime state file when done
         try:
-            if os.path.exists(REALTIME_STATE_FILE):
-                os.remove(REALTIME_STATE_FILE)
+            if os.path.exists(self.state_file):
+                os.remove(self.state_file)
         except Exception:
             pass
 
@@ -380,8 +498,8 @@ class PaperTradingEngine:
                 "recent_trades": self.today_trades[-5:] if self.today_trades else [],
             }
             # Ensure directory exists
-            os.makedirs(os.path.dirname(REALTIME_STATE_FILE), exist_ok=True)
-            with open(REALTIME_STATE_FILE, "w") as f:
+            os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
+            with open(self.state_file, "w") as f:
                 json.dump(state, f, indent=2)
 
             # Also write equity point for charting
@@ -390,7 +508,7 @@ class PaperTradingEngine:
                 "equity": self.balance,
                 "pnl": self.balance - self.starting_balance,
             }
-            with open(EQUITY_FILE, "a") as f:
+            with open(self.equity_file, "a") as f:
                 f.write(json.dumps(equity_point) + "\n")
         except Exception as e:
             logger.debug(f"Could not write realtime state: {e}")
@@ -408,8 +526,8 @@ class PaperTradingEngine:
                 timestamp, direction, entry_price, exit_price, pnl, stake.
         """
         try:
-            os.makedirs(os.path.dirname(TRADES_FILE), exist_ok=True)
-            with open(TRADES_FILE, "a") as f:
+            os.makedirs(os.path.dirname(self.trades_file), exist_ok=True)
+            with open(self.trades_file, "a") as f:
                 f.write(json.dumps(trade, default=str) + "\n")
         except Exception as e:
             logger.debug(f"Could not write realtime trade: {e}")
@@ -591,10 +709,10 @@ class PaperTradingEngine:
                 "pnl": self.balance - self.starting_balance,
                 "trades_today": len(self.today_trades),
             }
-            os.makedirs(os.path.dirname(REALTIME_STATE_FILE), exist_ok=True)
-            with open(REALTIME_STATE_FILE, "w") as f:
+            os.makedirs(os.path.dirname(self.state_file), exist_ok=True)
+            with open(self.state_file, "w") as f:
                 json.dump(state, f, indent=2)
-            logger.error("Alert written to %s: %s", REALTIME_STATE_FILE, reason)
+            logger.error("Alert written to %s: %s", self.state_file, reason)
         except Exception as e:
             logger.error("Could not write halt alert: %s", e)
 
@@ -653,18 +771,46 @@ class PaperTradingEngine:
             # Duración del contrato: respeta la intención de la signal (15m max)
             duration_s = min(max(signal.duration_seconds, 60), 3600)  # 1m-1h
             stake = min(size, self.balance * 0.02)  # cap 2% del balance
-            if stake < DERIV_MIN_STAKE:
-                logger.info("Stake %.2f < mínimo %.2f → salto trade", stake, DERIV_MIN_STAKE)
+
+            spec = resolve_spec(self.symbol)
+            if stake < spec.min_stake:
+                logger.info(
+                    "Stake %.2f < mínimo %.2f para %s → salto trade",
+                    stake, spec.min_stake, spec.family,
+                )
                 return
+
+            # Para familias multiplier el broker no entiende duración: el
+            # cierre lo managea con limit_order en USD. Traducimos la
+            # distancia de precio de la señal a montos sobre el stake.
+            tp_amount = sl_amount = None
+            if spec.is_multiplier:
+                entry = float(signal.entry_price) or 1.0
+                if signal.type == SignalType.LONG:
+                    tp_pct = abs(signal.take_profit - entry) / entry
+                    sl_pct = abs(entry - signal.stop_loss) / entry
+                else:
+                    tp_pct = abs(entry - signal.take_profit) / entry
+                    sl_pct = abs(signal.stop_loss - entry) / entry
+                mult = spec.multiplier or 1
+                tp_amount = stake * tp_pct * mult
+                sl_amount = stake * sl_pct * mult
+
             receipt = await self.contract_executor.place(
                 client, self.symbol, signal.type.value, stake,
-                duration_s=min(max(signal.duration_seconds, 60), 3600),
+                duration_s=duration_s,
                 strategy_ref=self.strategy_name,
+                take_profit_amount=tp_amount,
+                stop_loss_amount=sl_amount,
             )
             contract_id = receipt["contract_id"]
-            logger.info("Contract placed: %s (stake=%.2f)", contract_id, stake)
+            logger.info(
+                "Contract placed: %s (stake=%.2f, type=%s, kind=%s)",
+                contract_id, stake, receipt.get("contract_type"), receipt.get("expiry_kind"),
+            )
             result = await self.contract_executor.wait_settlement(
-                client, receipt["contract_id"], duration_s=duration_s
+                client, receipt["contract_id"], duration_s=duration_s,
+                expiry_kind=receipt.get("expiry_kind", EXPIRY_BINARY),
             )
             pnl = result.get("pnl") or 0.0
             won = result.get("won")
@@ -677,12 +823,20 @@ class PaperTradingEngine:
             exit_price = result.get("sell_price", 0.0)
             trade.contract_id = str(receipt["contract_id"])
 
-            # Re-sincronizar balance con el broker (tras settlement)
+            # Re-sincronizar balance con el broker (tras settlement).
+            # El balance del broker YA incluye el resultado del contrato: NO
+            # se le debe sumar el PnL otra vez (doble conteo que inflaba el
+            # equity y disparaba el circuit breaker con losses falsas).
+            balance_synced = False
             try:
                 bal = await client.balance()
-                self.balance = float(bal.get("balance", {}).get("balance", self.balance))
+                broker_balance = float(
+                    bal.get("balance", {}).get("balance", self.balance)
+                )
+                self.balance = broker_balance
+                balance_synced = True
             except Exception:
-                self.balance += pnl  # fallback al PnL local
+                logger.warning("No se pudo sincronizar balance con el broker")
         else:
             # Modo simulated: simulación local TP/SL (legacy)
             pnl, exit_reason, exit_price = await self._simulate_paper_trade(
@@ -695,7 +849,11 @@ class PaperTradingEngine:
         trade.status = "WON" if pnl > 0 else "LOST"
         trade.duration_seconds = duration_s if self.execution_mode == "contract" else 60
 
-        self.balance += pnl
+        if self.execution_mode != "contract" or not balance_synced:
+            # En modo simulated el balance es local (hay que aplicarlo). En
+            # modo contract, si falló la sincronización, se aplica el PnL
+            # local como fallback.
+            self.balance += pnl
         self.risk_manager.record_trade(pnl, self.balance)
         self.circuit_breaker.update(
             loss=pnl < 0,
@@ -740,7 +898,9 @@ class PaperTradingEngine:
         # Count consecutive empty/failed ticks responses. 3 attempts (15s of
         # silence) → WS is dead → trigger a reconnect inside the trade
         # monitoring window. Without this, the monitoring loop would burn
-        # the entire max_duration polling a dead WS, then exit NO_DATA.
+        # the entire max_duration polling a dead WS, then exit with
+        # ``NO_DATA`` — producing the entry = exit zombie trades
+        # observed on 2026-08-03 (all 8 trades exited at entry with P&L=$0).
         empty_streak = 0
         MAX_EMPTY_TICK_RETRIES = 3
 
@@ -758,7 +918,7 @@ class PaperTradingEngine:
                     empty_streak = 0  # reset on success
                     # Use the latest tick price
                     current_price = float(ticks[-1])
-                    
+
                     # Update realtime state during trade monitoring
                     self.balance  # touch
                     self._write_realtime_state()
@@ -886,7 +1046,7 @@ class PaperTradingEngine:
             "score_threshold": self.score_threshold,
         }
 
-        report_file = self.report_dir / "paper_trading_report.json"
+        report_file = self.report_dir / f"paper_trading_report_{self.strategy_name}_{self.symbol}.json"
         with open(report_file, "w") as f:
             json.dump(report, f, indent=2, default=str)
         logger.info("Paper trading report saved to %s", report_file)
@@ -906,6 +1066,8 @@ async def run_paper_trading(
     symbol: str = "RB100",
     max_trades: int = 30,
     strategy_name: str = "auto",
+    execution_mode: str = "contract",
+    score_threshold: float | None = None,
 ) -> None:
     """Run a paper-trading session on the Deriv demo account.
 
@@ -922,14 +1084,22 @@ async def run_paper_trading(
         strategy_name: Strategy registry key (``breakout``, ``volatility``,
             ``confluence``, ``step_index``, ``drift_boom_crash``) or
             ``"auto"`` to resolve from the symbol's instrument family.
+        execution_mode: ``"contract"`` (real binary contracts on demo) or
+            ``"simulated"`` (local TP/SL simulation, legacy).
+        score_threshold: Umbral de score explícito. Si es ``None``, cada
+            estrategia usa su propio umbral configurado.
     """
     config = DerivConfig.from_yaml()
     client = DerivClient(config)
-    engine = PaperTradingEngine(
-        symbol=symbol,
-        max_trades=max_trades,
-        strategy_name=strategy_name,
-    )
+    engine_kwargs: dict = {
+        "symbol": symbol,
+        "max_trades": max_trades,
+        "strategy_name": strategy_name,
+        "execution_mode": execution_mode,
+    }
+    if score_threshold is not None:
+        engine_kwargs["score_threshold"] = float(score_threshold)
+    engine = PaperTradingEngine(**engine_kwargs)
     try:
         await client.connect()
         logger.info("Paper trading client connected (account=%s)", config.account_id)
@@ -950,4 +1120,3 @@ __all__ = [
     "run_paper_trading",
     "_auto_resolve_strategy",
 ]
-

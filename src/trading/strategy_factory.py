@@ -34,6 +34,7 @@ from src.strategies.range_break import RangeBreakConfig, RangeBreakStrategy
 from src.strategies.step_index import StepIndexConfig, StepIndexStrategy
 from src.strategies.volatility import VolatilityConfig, VolatilityStrategy
 from src.strategies.volatility_v2 import VolatilityStrategyV2, VolatilityV2Config
+from src.strategies.volatility_v3 import VolatilityStrategyV3, VolatilityV3Config
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +65,10 @@ class ConfluenceStrategy(Strategy):
         super().__init__("Confluence", symbol)
         self.breakout = breakout or RangeBreakStrategy(symbol=symbol)
         self.volatility = volatility or VolatilityStrategy(symbol=symbol)
+        # Configurable por el runner: sin esto la confluencia siempre exige
+        # score >= 0.30 en la sub-estrategia de volatilidad, indépendientemente
+        # del umbral solicitado.
+        self.volatility_threshold: float | None = None
 
     def generate_signal(self, data) -> Signal:  # type: ignore[override]
         """Generate a signal only when both strategies agree."""
@@ -142,6 +147,26 @@ class ConfluenceStrategy(Strategy):
             },
         )
 
+    def apply_score_threshold(self, threshold: float) -> None:
+        """Propaga el umbral a las dos sub-estrategias.
+
+        La confluencia sólo emite señal cuando breakout Y volatility coinciden
+        en dirección; el filtro final usa el umbral MÁS alto de ambos, así
+        que el umbral efectivo baja con el score de la sub-estrategia.
+        """
+        self.volatility_threshold = threshold
+        try:
+            self.volatility.config.score_threshold = threshold
+        except Exception:
+            pass
+        scorer = getattr(self.breakout, "signal_scorer", None)
+        if scorer is not None:
+            try:
+                scorer.entry_threshold = threshold
+                self.breakout.score_threshold = threshold
+            except Exception:
+                pass
+
     def get_win_probability(self, signal: Signal) -> float:
         """Confluence signals are higher quality → slight bump in base rate."""
         if signal.type == SignalType.NO_SIGNAL:
@@ -166,6 +191,7 @@ STRATEGY_REGISTRY: dict[str, type[Strategy]] = {
     "range_break": RangeBreakStrategy,
     "volatility": VolatilityStrategy,
     "volatility_v2": VolatilityStrategyV2,
+    "volatility_v3": VolatilityStrategyV3,
     "confluence": ConfluenceStrategy,
     "step_index": StepIndexStrategy,
     "drift_boom_crash": DriftBoomCrashStrategy,
@@ -178,6 +204,7 @@ _CONFIG_REGISTRY: dict[str, type] = {
     "range_break": RangeBreakConfig,
     "volatility": VolatilityConfig,
     "volatility_v2": VolatilityV2Config,
+    "volatility_v3": VolatilityV3Config,
     "confluence": type(None),  # Confluence uses sub-strategy defaults
     "step_index": StepIndexConfig,
     "drift_boom_crash": DriftBoomCrashConfig,
@@ -225,6 +252,25 @@ def create_strategy(
 
     cls = STRATEGY_REGISTRY[key]
     logger.debug("Creating strategy '%s' → %s (symbol=%s)", name, cls.__name__, symbol)
+
+    # Filtra kwargs que el constructor no acepta. Cada familia de estrategia
+    # tiene una firma distinta (config / signal_scorer / score_threshold) y
+    # el runner no debe romperse al pasar un umbral que una estrategia no
+    # conoce — en ese caso se usa su config por defecto.
+    import inspect
+
+    try:
+        accepted = set(inspect.signature(cls.__init__).parameters) - {"self"}
+    except (TypeError, ValueError):
+        accepted = None
+
+    if accepted is not None:
+        dropped = sorted(k for k in kwargs if k not in accepted)
+        if dropped:
+            logger.debug(
+                "Strategy '%s' no acepta %s — se usan sus defaults", name, dropped
+            )
+        kwargs = {k: v for k, v in kwargs.items() if k in accepted}
 
     # ConfluenceStrategy needs sub-strategy instances, not raw config
     if key == "confluence":

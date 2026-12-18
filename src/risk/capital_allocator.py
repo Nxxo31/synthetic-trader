@@ -57,7 +57,7 @@ class CapitalAllocatorConfig:
             se fuerza a este mínimo (defensa contra capital total muy bajo).
         rebalance_daily: Si True, al llamar reset_daily() el superávit se
             recalcula desde el capital total actual (reserva puede crecer con
-            ganancias). Si False, el superávit del día siempre es el 20% del
+            ganancias). Si False, el superávit del día siempre es el 5% del
             initial_capital (más conservador).
     """
 

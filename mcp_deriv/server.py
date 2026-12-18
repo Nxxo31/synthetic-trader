@@ -21,6 +21,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import sys
 from typing import Any
 
@@ -316,10 +317,15 @@ async def tool_run_backtest(params: dict) -> dict:
 
 
 async def tool_bot_status(_: dict) -> dict:
-    state_file = PROJECT_ROOT / "realtime" / "paper_state.json"
+    state_file = Path(os.environ.get("REALTIME_STATE_FILE", PROJECT_ROOT / "realtime" / "paper_state.json"))
     status: dict = {"kill_switch": is_killed(), "token_configured": _token_configured()}
     if state_file.exists():
-        status["paper_state"] = json.loads(state_file.read_text(encoding="utf-8"))
+        try:
+            text = state_file.read_text(encoding="utf-8").strip()
+            status["paper_state"] = json.loads(text) if text else None
+        except json.JSONDecodeError:
+            status["paper_state"] = None
+            status["note"] = "paper_state.json corrupto o vacío"
     else:
         status["paper_state"] = None
         status["note"] = "Sin estado del paper runner (no iniciado en este host)."

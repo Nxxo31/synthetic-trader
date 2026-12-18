@@ -49,6 +49,8 @@ async def _ensure_cache(symbol: str, granularity: int, min_candles: int = 5000) 
 
     Usa el store local; si no hay suficientes, descarga vía cliente público.
     """
+    from src.data.store import CandleStore
+    from src.connection.deriv_client import DerivClient, DerivConfig
     store = CandleStore("data")
     existing = store.load(symbol, granularity)
     if len(existing) >= min_candles:
